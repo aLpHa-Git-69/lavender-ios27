@@ -34,3 +34,4 @@ This document tracks every milestone from repository creation through GitHub Act
 
 ## Phase 2: iOS 27 Rootfs (`userdata`)
 - Workflow `.github/workflows/rootfs-ios27.yml` staged (`workflow_dispatch`). Execution deferred until Phase 1 confirms Darwin 27 kernel reaches userland mount / panic on `lavender`.
+- Metal / Adreno 512 GPU bring-up reference noted for Phase 2 userland/graphics work: https://github.com/aLpHa-Git-69/lavender-metal.git.
