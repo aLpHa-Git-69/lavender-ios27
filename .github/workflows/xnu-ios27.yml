@@ -75,9 +75,6 @@ jobs:
   build-kernel:
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 90
-    env:
-      XNU_SRC: ${{ runner.temp }}/xnu-src
-      XNUDEPS: ${{ runner.temp }}/xnu-deps
     steps:
       - uses: actions/checkout@v5
       - name: Install Homebrew dependencies
@@ -111,10 +108,15 @@ jobs:
           BUILD_CONFIG: build.config.lavender
           TOOLCHAIN: ${{ inputs.toolchain || 'apple' }}
           XNU_WARNINGS: "1"
+          XNU_SRC: ${{ runner.temp }}/xnu-src
+          XNUDEPS: ${{ runner.temp }}/xnu-deps
         run: |
           kernel/build.sh
 
       - name: Collect kernel binary and audit ARMv8.0 instructions
+        env:
+          XNU_SRC: ${{ runner.temp }}/xnu-src
+          XNUDEPS: ${{ runner.temp }}/xnu-deps
         run: |
           mkdir -p out-kernel
           KF=""
