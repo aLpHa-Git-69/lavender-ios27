@@ -28,9 +28,17 @@ This document tracks every milestone from repository creation through GitHub Act
 - Updated `shim/loader.c` and `shim/loader_test.c` to set `ba->Video.v_display = 0` when `-v` is present (so XNU `-v` live console draws to the panel instead of locking `v_display = 1` graphic mode).
 - Updated `tools/lavender/mkadt.py` to emit XNU 12377 requirements: `random-seed` (256B), NVRAM properties (`build_nvram_image()`), `manifest-properties`, `/chosen/{darwin-board,psci-method,display-size,display-rotation}`, `/cpus/cluster-type='P'`, and `/arm-io/gic` with `vtimer-intid` + `redistributor-stride`.
 
-### 5. GitHub Actions Automation
+### 5. GitHub Actions Automation & Verified Phase 1 Build
 - Created `.github/workflows/xnu-ios27.yml` (`checks`, `build-kernel`, `pack-shim`, `qemu-smoke`) and `.github/workflows/rootfs-ios27.yml` (manual Phase 2 IPSW-to-sparse APFS builder).
-- Pending first CI execution and hardware test on `lavender`.
+- Verified CI run [`46897684767`](https://github.com/aLpHa-Git-69/lavender-ios27/actions/runs/46897684767) (`6f9280a`):
+  - `checks`: `tools/boards.py check`, `tools/kconfig.py check`/`list bringup lavender`, `check_payload.py --dtb`, `mkadt.py`, `shim/{host_test,loader_test,gic_test}`, and `kernel/verify.sh` (`xnu-12377.121.6 + 206 overlay files + 7 patches`) all passed; added `osfmk/arm64/vm_bsd.c` (`MACH_KERNEL_PRIVATE`) to `kernel/syntax-check.skip`.
+  - `build-kernel` (`8m45s`, `macos-15-intel`): compiled `mach.development.bcm2837` (`16.9 MiB` slimmed via `strip -S -x`), verified `_lavender_sdhci_init`/`_lavender_sdhci_rootdev`/`_lavender_log_putc`/`_lavender_log_flush_sync`/`_gic_vtimer_intid`, and passed `otool -tV` ARMv8.0 audit (`0` LSE atomics and `0` `MSR PAN` instructions); uploaded artifact `xnu-ios27-kernel` (`15615361801`).
+  - `qemu-smoke` (`4m26s`): booted ARMv8.0 XNU 12377.121.6 across 4 CPUs (`GenericARMPE: all started: 4 processors running`, AMFI/Sandbox stand-ins, `MiniIOMobileFramebuffer`) to `IOFindBSDRoot` (`qemu-smoke-log`, `15615507638`).
+  - `pack-shim` (`29s`): packed `lavender-ios27-boot-img` (`15615592537`, `19,719,185` bytes; all 3 images `6.9M` <= `7,340,032`-byte ABL limit, `emmcrw=0` verified on diag/1cpu):
+    - `shim-boot-ios27-diag.img`: SHA-256 `7e4fe729729345e09151cb95667b44084e877c3382dc7fa11f04b2da828fe629`
+    - `shim-boot-ios27-1cpu.img`: SHA-256 `3a2caaf161f601c535aa36aa606b1b5e0bab593167f65b8375069aa16cf691df`
+    - `shim-boot-ios27.img`: SHA-256 `7b10c7987acf1f304d5ee99a072a6523fae618e8c660c75fd5b5dae343bc4c5e`
+- Ready for Phase 1 hardware test on `lavender` (preserving iOS 16 `userdata`).
 
 ## Phase 2: iOS 27 Rootfs (`userdata`)
 - Workflow `.github/workflows/rootfs-ios27.yml` staged (`workflow_dispatch`). Execution deferred until Phase 1 confirms Darwin 27 kernel reaches userland mount / panic on `lavender`.

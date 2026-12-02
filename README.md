@@ -14,8 +14,8 @@ Experimental port of **Darwin 27 / XNU 12377.121.6 (iOS 27)** to the **Xiaomi Re
 
 | Phase | Goal | Target Partition | Rootfs Safety | Status |
 | --- | --- | --- | --- | --- |
-| **Phase 1** | Boot `mach.development.bcm2837` (`xnu-12377.121.6`) via `recovery` shim, bring up live framebuffer console & `SANTONILOG1` log capture | `recovery` only | `emmcrw=0` (read-only) | Building in CI |
-| **Phase 2** | Package iOS 27 (`iPhone12,1`) APFS sparse image, flash to `userdata`, and boot Darwin 27 userland | `recovery` + `userdata` | `emmcrw=1 rootrw=1` | Workflow staged |
+| **Phase 1** | Boot `mach.development.bcm2837` (`xnu-12377.121.6`) via `recovery` shim, bring up live framebuffer console & `SANTONILOG1` log capture | `recovery` only | `emmcrw=0` (read-only) | Ready for Phase 1 hardware test |
+| **Phase 2** | Package iOS 27 (`iPhone12,1`) APFS sparse image, flash to `userdata`, and boot Darwin 27 userland | `recovery` + `userdata` | `emmcrw=1 rootrw=1` | Workflow staged (`lavender-metal` noted for GPU) |
 
 ## Repository Highlights
 
