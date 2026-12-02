@@ -1,0 +1,10 @@
+# shellcheck shell=bash
+# build.config.lavender -- Redmi Note 7 (lavender, SDM660, 4x Cortex-A73 Gold, ARMv8.0-A).
+# Sources build.config.arm64, disables ARMv8.2+ LSE/PAN flags, and selects the lavender kconfig fragment.
+# shellcheck source=build.config.arm64
+. "$HAKIOS/build.config.arm64"
+
+# SDM660 Kryo 260 Gold (Cortex-A73) is ARMv8.0-A: no LSE atomics, no PAN, no ARMv8.2.
+export XNU_ARMV80=1
+export XNU_CPU_FLAGS="-mcpu=cortex-a53 -DLAVENDER_ARMV80=1"
+export KCONFIG_FRAGMENTS="bringup lavender"

@@ -1,0 +1,267 @@
+name: xnu-ios27
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS runner architecture for XNU build
+        required: false
+        default: macos-15-intel
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+      toolchain:
+        description: Mach-O toolchain
+        required: false
+        default: apple
+        type: choice
+        options:
+          - apple
+          - llvm
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install host check tools
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -q &&
+               sudo timeout 240 apt-get install -y -q gcc-aarch64-linux-gnu qemu-user shellcheck clang lld llvm zlib1g-dev libssl-dev gawk; then
+              exit 0
+            fi
+            echo "attempt $attempt failed; waiting"
+            sleep $((attempt * 30))
+          done
+          exit 1
+
+      - name: Board, Kconfig, and lavender tool checks
+        run: |
+          python3 tools/boards.py check
+          python3 tools/kconfig.py check --fragments "bringup lavender"
+          python3 tools/lavender/check_payload.py --board lavender --dtb resources/lavender_dtb.bin
+          python3 tools/lavender/mkadt.py /tmp/lavender.adt --board lavender --native
+          ls -lh /tmp/lavender.adt
+
+      - name: Shim host unit tests
+        run: |
+          mkdir -p shim/out
+          clang -O2 -Wall -Ishim -DBOARD_LAVENDER -o shim/out/host_test shim/console.c shim/host_test.c && ./shim/out/host_test
+          clang -O2 -Wall -Ishim -o shim/out/loader_test shim/loader_test.c shim/loader.c && ./shim/out/loader_test
+          clang -O2 -Wall -Ishim -o shim/out/gic_test shim/gic_test.c && ./shim/out/gic_test
+
+      - name: Verify kernel overlay and patches round-trip
+        run: kernel/verify.sh
+
+      - name: Syntax-check added kernel C/C++ files
+        run: kernel/syntax-check.sh
+
+  build-kernel:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Homebrew dependencies
+        run: |
+          brew install gawk python@3.12 xz
+          python3.12 --version
+          gawk --version | head -n 1
+          /usr/bin/xcrun --sdk iphoneos --show-sdk-path
+          clang --version
+
+      - name: Cache XNU stage1 deps and DriverKit headers
+        uses: actions/cache@v4
+        with:
+          path: |
+            ../xnu-12377-hakios-deps/stage1
+            ../xnu-12377-hakios-deps/MacOSX26.5.sdk
+          key: xnu-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('kernel/UPSTREAM', 'kernel/deps/stage1.sh') }}
+
+      - name: Build XNU 12377 for lavender (ARMv8.0)
+        env:
+          BUILD_CONFIG: build.config.lavender
+          TOOLCHAIN: ${{ inputs.toolchain || 'apple' }}
+          XNU_WARNINGS: "1"
+        run: |
+          kernel/build.sh
+
+      - name: Collect kernel binary and audit ARMv8.0 instructions
+        run: |
+          mkdir -p out-kernel
+          KF=""
+          for cand in \
+            ../xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837 \
+            ../xnu-12377-hakios/BUILD/obj/mach.development.bcm2837; do
+            if [ -f "$cand" ]; then
+              KF="$cand"
+              break
+            fi
+          done
+          [ -n "$KF" ] || { echo "mach.development.bcm2837 not found"; exit 1; }
+          cp -L "$KF" out-kernel/mach.development.bcm2837
+          cp ../xnu-12377-hakios-deps/build.log out-kernel/build.log || true
+          cp ../xnu-12377-hakios-deps/warnings-ours.txt out-kernel/warnings-ours.txt || true
+
+          ls -lh out-kernel/mach.development.bcm2837
+          file out-kernel/mach.development.bcm2837
+
+          echo "=== Disassembly sample ==="
+          /usr/bin/xcrun --sdk iphoneos otool -tV out-kernel/mach.development.bcm2837 > out-kernel/disasm.txt
+          head -n 20 out-kernel/disasm.txt
+
+          echo "=== Lavender symbol check ==="
+          /usr/bin/xcrun --sdk iphoneos nm out-kernel/mach.development.bcm2837 | grep -E 'lavender_sdhci|lavender_log|gic_vtimer' | tee out-kernel/symbols.txt
+
+          echo "=== ARMv8.0 LSE / PAN instruction audit ==="
+          awk '/^[0-9a-f]+[[:space:]]/ { $1=""; sub(/[[:space:]]*;.*$/, ""); print $0 }' out-kernel/disasm.txt \
+            | grep -iE '^[[:space:]]*(cas[abhl]*|ldadd[abhl]*|ldclr[abhl]*|ldeor[abhl]*|ldset[abhl]*|swp[abhl]*)[[:space:]]|^[[:space:]]*msr[[:space:]].*\bpan\b' \
+            | head -n 40 > out-kernel/bad-insns.txt || true
+          if [ -s out-kernel/bad-insns.txt ]; then
+            echo "::error::Forbidden ARMv8.1+ LSE or PAN instruction(s) found in mach.development.bcm2837!"
+            cat out-kernel/bad-insns.txt
+            exit 1
+          fi
+          echo "ARMv8.0 audit PASSED: 0 LSE atomics and 0 MSR PAN instructions found." | tee out-kernel/audit.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xnu-ios27-kernel
+          path: |
+            out-kernel/mach.development.bcm2837
+            out-kernel/audit.txt
+            out-kernel/symbols.txt
+            out-kernel/build.log
+            out-kernel/warnings-ours.txt
+          if-no-files-found: warn
+
+  pack-shim:
+    needs: build-kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install shim toolchain
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -q &&
+               sudo timeout 240 apt-get install -y -q clang lld llvm python3; then
+              exit 0
+            fi
+            echo "attempt $attempt failed; waiting"
+            sleep $((attempt * 30))
+          done
+          exit 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: xnu-ios27-kernel
+          path: kernel-artifact
+
+      - name: Build and verify lavender boot images
+        run: |
+          mkdir -p dist
+          KERNEL="$PWD/kernel-artifact/mach.development.bcm2837"
+          chmod +x shim/build.sh
+
+          # 1. Phase 1 diagnostic image (userdata strictly read-only, verbose live console)
+          BOARD=lavender ROOTDEV=emmcroot0 \
+            OVERRIDE_CMDLINE="cpus=4 sweetlog=1 emmcrw=0 rd=emmcroot0 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 tb24=1 debug=0x8 -v keepsyms=1 wdt=-1 lavender" \
+            bash shim/build.sh "$KERNEL"
+          mv shim/out/shim-boot.img dist/shim-boot-ios27-diag.img
+
+          # 2. Phase 1 single-CPU diagnostic fallback (isolated core0 bringup)
+          BOARD=lavender ROOTDEV=emmcroot0 \
+            OVERRIDE_CMDLINE="cpus=1 sweetlog=1 emmcrw=0 rd=emmcroot0 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 tb24=1 debug=0x8 -v keepsyms=1 wdt=-1 lavender" \
+            bash shim/build.sh "$KERNEL"
+          mv shim/out/shim-boot.img dist/shim-boot-ios27-1cpu.img
+
+          # 3. Phase 2 normal iOS 27 boot image (rw root once iOS 27 rootfs is flashed to userdata)
+          BOARD=lavender ROOTDEV=emmcroot0 \
+            OVERRIDE_CMDLINE="cpus=4 sweetlog=1 emmcrw=1 rootrw=1 rd=emmcroot0 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 tb24=1 sweetfb_noconsole=1 wdt=-1 lavender" \
+            bash shim/build.sh "$KERNEL"
+          mv shim/out/shim-boot.img dist/shim-boot-ios27.img
+
+          echo "=== Verifying payload command lines ==="
+          for img in dist/shim-boot-ios27-diag.img dist/shim-boot-ios27-1cpu.img; do
+            python3 tools/lavender/payload_cmdline.py --image "$img" --require "rd=emmcroot0" --require "emmcrw=0" --require "-v"
+            if python3 tools/lavender/payload_cmdline.py --image "$img" | grep -q "emmcrw=1"; then
+              echo "::error::$img unexpectedly contains emmcrw=1!"
+              exit 1
+            fi
+          done
+          python3 tools/lavender/payload_cmdline.py --image dist/shim-boot-ios27.img --require "rd=emmcroot0" --require "emmcrw=1" --require "rootrw=1"
+
+          (cd dist && sha256sum shim-boot-ios27*.img > SHA256SUMS)
+          cat > dist/FLASH.txt <<'EOF'
+          lavender-ios27 boot images (Redmi Note 7 / SDM660)
+          ===================================================
+
+          PHASE 1 (Kernel Bring-up Test - keeps iOS 16 userdata READ-ONLY):
+            fastboot flash recovery shim-boot-ios27-diag.img
+            fastboot reboot recovery
+
+          If SMP/secondary cores stall, test single-core bring-up:
+            fastboot flash recovery shim-boot-ios27-1cpu.img
+            fastboot reboot recovery
+
+          Pull SANTONILOG1 from SYSTEM in TWRP (adb pull /dev/block/by-name/system):
+            python3 tools/lavender/sweet-log.py read system.img
+
+          PHASE 2 (Only after kernel boots cleanly AND iOS 27 rootfs is flashed to userdata):
+            fastboot flash recovery shim-boot-ios27.img
+            fastboot reboot recovery
+          EOF
+
+          ls -lh dist/
+          cat dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lavender-ios27-boot-img
+          path: dist/
+
+  qemu-smoke:
+    needs: build-kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install QEMU and LLVM tools
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -q &&
+               sudo timeout 240 apt-get install -y -q clang lld llvm qemu-system-arm qemu-efi-aarch64 python3; then
+              exit 0
+            fi
+            echo "attempt $attempt failed; waiting"
+            sleep $((attempt * 30))
+          done
+          exit 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: xnu-ios27-kernel
+          path: kernel-artifact
+
+      - name: Build UEFI loader and smoke-test kernel in QEMU
+        run: |
+          arch/arm64/boot/build.sh
+          tools/qemu-kernel.sh --no-devices --cpus 4 --seconds 90 --log qemu-kernel.log kernel-artifact/mach.development.bcm2837 || true
+          cat qemu-kernel.log || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-smoke-log
+          path: qemu-kernel.log
+          if-no-files-found: ignore

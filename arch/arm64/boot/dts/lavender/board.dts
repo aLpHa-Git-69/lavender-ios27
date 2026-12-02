@@ -1,0 +1,15 @@
+/dts-v1/;
+
+// Xiaomi Redmi Note 7 (lavender, SDM660) board description for XNU 12377 / Darwin 27.
+// Booted via the bare-metal Android recovery shim (shim/) on the 4x Cortex-A73 Gold cluster.
+/ {
+	name = "lavender";
+	description = "Xiaomi Redmi Note 7 (SDM660)";
+	soc = "sdm660";
+
+	features = <>;
+
+	backlight {
+		type = "soft";
+	};
+};

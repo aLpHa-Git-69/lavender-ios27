@@ -1,0 +1,94 @@
+name: rootfs-ios27
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipsw_url:
+        description: Direct URL to iOS 27 IPSW (e.g. iPhone12,1 Restore IPSW)
+        required: true
+        type: string
+      fips_in:
+        description: Corecrypto FIPS "In variable" 64-hex hash (leave default for 27.2/24B119)
+        required: false
+        default: "AE2C707EB9149A03BA76C9B332CA5C2FBF758191271C221E28EACA40D8065C18"
+        type: string
+      fips_mac:
+        description: Corecrypto FIPS "MAC generated" 64-hex hash (leave default for 27.2/24B119)
+        required: false
+        default: "F0BBB5196E13FC74FEF80014965B915B0882AD557535BCAA07E34BA4959771D1"
+        type: string
+      profile:
+        description: Rootfs size profile (--prune recommended for lavender 4GB/6GB RAM)
+        required: false
+        default: prune
+        type: choice
+        options:
+          - prune
+          - full
+          - min
+
+permissions:
+  contents: read
+
+jobs:
+  build-rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install IPSW & APFS packaging tools
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -q &&
+               sudo timeout 240 apt-get install -y -q curl unzip p7zip-full clang lld llvm python3 wget; then
+              exit 0
+            fi
+            echo "attempt $attempt failed; waiting"
+            sleep $((attempt * 30))
+          done
+          IPSW_VER="3.1.580"
+          curl -fsSL -o /tmp/ipsw.tar.gz "https://github.com/blacktop/ipsw/releases/download/v${IPSW_VER}/ipsw_${IPSW_VER}_linux_x86_64.tar.gz" || true
+          if [ -s /tmp/ipsw.tar.gz ]; then
+            sudo tar -xzf /tmp/ipsw.tar.gz -C /usr/local/bin ipsw
+          else
+            echo "::warning::Install blacktop/ipsw binary if IPSW uses .aea encryption."
+          fi
+
+      - name: Unpack IPSW and patch userland for ARMv8.0 / non-PAC execution
+        env:
+          IOS: ${{ github.workspace }}/ios27
+        run: |
+          mkdir -p "$IOS" work
+          curl -fL -o work/restore.ipsw "${{ inputs.ipsw_url }}"
+          bash darwin/tools/unpack.sh work/restore.ipsw "$IOS"
+          rm -f work/restore.ipsw
+
+          clang -O2 -Iarch/arm64/tools arch/arm64/tools/pacstrip.c -o /tmp/pacstrip
+          /tmp/pacstrip cache "$IOS/dyld-strip" "$IOS/dyld"/dyld_shared_cache_arm64e*
+          python3 darwin/tools/fips26.py "$IOS/dyld-strip" "${{ inputs.fips_in }}" "${{ inputs.fips_mac }}"
+
+          PROFILE_FLAG=""
+          if [ "${{ inputs.profile }}" = "prune" ]; then
+            PROFILE_FLAG="--prune"
+          elif [ "${{ inputs.profile }}" = "min" ]; then
+            PROFILE_FLAG="--min"
+          fi
+
+          # Note: full SpringBoard launch also benefits from darwin/userland/inj26.sh + root26-darwin.sh
+          # built with the iOS SDK & theos; this workflow packages the base APFS rootfs & dyld cache.
+          PACSTRIP=/tmp/pacstrip WORK="$IOS/image-tree" \
+            python3 darwin/tools/mkimage26.py $PROFILE_FLAG "$IOS/ios27-root.apfs"
+
+      - name: Convert APFS rootfs to Android sparse image
+        env:
+          IOS: ${{ github.workspace }}/ios27
+        run: |
+          mkdir -p out-rootfs
+          python3 tools/lavender/img2simg.py "$IOS/ios27-root.apfs" out-rootfs/ios27-root.simg
+          (cd out-rootfs && sha256sum ios27-root.simg > SHA256SUMS)
+          ls -lh out-rootfs/ios27-root.simg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lavender-ios27-rootfs
+          path: out-rootfs/

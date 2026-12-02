@@ -1,0 +1,20 @@
+/dts-v1/;
+
+// Qualcomm Snapdragon 660 (SDM660) minimal SoC description for Redmi Note 7 (lavender).
+// Only the blocks used by Phase 1 bring-up (4x Cortex-A73 Gold cores, GICv3, PSCI SMC) are described here.
+/ {
+	name = "sdm660";
+	description = "Qualcomm Snapdragon 660 (SDM660)";
+
+	platform {
+		io-base = <0x01000000>;
+		io-size = <0x1F000000>;
+		gic-dist = <0x17A00000>;
+		gic-redist = <0x17B00000>;
+		gic-redist-size = <0x100000>;
+		gic-redist-stride = <0x20000>;
+		cores = <4>;
+		core-shift = <8>;
+		psci = "smc";
+	};
+};
