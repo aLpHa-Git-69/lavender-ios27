@@ -48,7 +48,8 @@ jobs:
       - name: Board, Kconfig, and lavender tool checks
         run: |
           python3 tools/boards.py check
-          python3 tools/kconfig.py check --fragments "bringup lavender"
+          python3 tools/kconfig.py check
+          python3 tools/kconfig.py list bringup lavender
           python3 tools/lavender/check_payload.py --board lavender --dtb resources/lavender_dtb.bin
           python3 tools/lavender/mkadt.py /tmp/lavender.adt --board lavender --native
           ls -lh /tmp/lavender.adt
@@ -73,9 +74,12 @@ jobs:
       - uses: actions/checkout@v5
       - name: Install Homebrew dependencies
         run: |
-          brew install gawk python@3.12 xz
+          command -v gawk >/dev/null || brew install gawk
+          command -v xz >/dev/null || brew install xz
+          command -v python3.12 >/dev/null || brew install python@3.12
           python3.12 --version
           gawk --version | head -n 1
+          xz --version | head -n 1
           /usr/bin/xcrun --sdk iphoneos --show-sdk-path
           clang --version
 
