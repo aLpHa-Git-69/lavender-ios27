@@ -75,6 +75,9 @@ jobs:
   build-kernel:
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 90
+    env:
+      XNU_SRC: ${{ runner.temp }}/xnu-src
+      XNUDEPS: ${{ runner.temp }}/xnu-deps
     steps:
       - uses: actions/checkout@v5
       - name: Install Homebrew dependencies
@@ -99,8 +102,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ../xnu-12377-hakios-deps/stage1
-            ../xnu-12377-hakios-deps/MacOSX26.5.sdk
+            ${{ runner.temp }}/xnu-deps/stage1
+            ${{ runner.temp }}/xnu-deps/MacOSX26.5.sdk
           key: xnu-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('kernel/UPSTREAM', 'kernel/deps/stage1.sh') }}
 
       - name: Build XNU 12377 for lavender (ARMv8.0)
@@ -116,8 +119,8 @@ jobs:
           mkdir -p out-kernel
           KF=""
           for cand in \
-            ../xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837 \
-            ../xnu-12377-hakios/BUILD/obj/mach.development.bcm2837; do
+            "$XNU_SRC/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837" \
+            "$XNU_SRC/BUILD/obj/mach.development.bcm2837"; do
             if [ -f "$cand" ]; then
               KF="$cand"
               break
@@ -125,11 +128,27 @@ jobs:
           done
           [ -n "$KF" ] || { echo "mach.development.bcm2837 not found"; exit 1; }
           cp -L "$KF" out-kernel/mach.development.bcm2837
-          cp ../xnu-12377-hakios-deps/build.log out-kernel/build.log || true
-          cp ../xnu-12377-hakios-deps/warnings-ours.txt out-kernel/warnings-ours.txt || true
+          cp "$XNUDEPS/build.log" out-kernel/build.log || true
+          cp "$XNUDEPS/warnings-ours.txt" out-kernel/warnings-ours.txt || true
 
           ls -lh out-kernel/mach.development.bcm2837
           file out-kernel/mach.development.bcm2837
+
+          echo "=== Slimming Mach-O debug/local symbols for 7 MiB ABL limit ==="
+          /usr/bin/xcrun --sdk iphoneos strip -S -o out-kernel/mach.stripS out-kernel/mach.development.bcm2837
+          /usr/bin/xcrun --sdk iphoneos strip -S -x -o out-kernel/mach.stripSx out-kernel/mach.development.bcm2837
+          gzS=$(gzip -9 -c out-kernel/mach.stripS | wc -c | tr -d ' ')
+          gzSx=$(gzip -9 -c out-kernel/mach.stripSx | wc -c | tr -d ' ')
+          echo "strip -S : raw=$(wc -c < out-kernel/mach.stripS) gz9=$gzS"
+          echo "strip -Sx: raw=$(wc -c < out-kernel/mach.stripSx) gz9=$gzSx"
+          if [ "$gzS" -le 6400000 ]; then
+            cp out-kernel/mach.stripS out-kernel/mach.development.bcm2837.slim
+            echo "Selected strip -S kernel (preserves all non-debug symbols)"
+          else
+            cp out-kernel/mach.stripSx out-kernel/mach.development.bcm2837.slim
+            echo "Selected strip -S -x kernel (preserves global symbols, shrinks __LINKEDIT)"
+          fi
+          rm -f out-kernel/mach.stripS out-kernel/mach.stripSx
 
           echo "=== Disassembly sample ==="
           /usr/bin/xcrun --sdk iphoneos otool -tV out-kernel/mach.development.bcm2837 > out-kernel/disasm.txt
@@ -154,6 +173,7 @@ jobs:
           name: xnu-ios27-kernel
           path: |
             out-kernel/mach.development.bcm2837
+            out-kernel/mach.development.bcm2837.slim
             out-kernel/audit.txt
             out-kernel/symbols.txt
             out-kernel/build.log
@@ -190,23 +210,26 @@ jobs:
       - name: Build and verify lavender boot images
         run: |
           mkdir -p dist
-          KERNEL="$PWD/kernel-artifact/mach.development.bcm2837"
+          KERNEL="$PWD/kernel-artifact/mach.development.bcm2837.slim"
           chmod +x shim/build.sh
 
           # 1. Phase 1 diagnostic image (userdata strictly read-only, verbose live console)
           BOARD=lavender ROOTDEV=emmcroot0 \
+            ENABLE_INIT_RAMDISK=0 NO_DUMMY_RAMDISK=1 \
             OVERRIDE_CMDLINE="cpus=4 sweetlog=1 emmcrw=0 rd=emmcroot0 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 tb24=1 debug=0x8 -v keepsyms=1 wdt=-1 lavender" \
             bash shim/build.sh "$KERNEL"
           mv shim/out/shim-boot.img dist/shim-boot-ios27-diag.img
 
           # 2. Phase 1 single-CPU diagnostic fallback (isolated core0 bringup)
           BOARD=lavender ROOTDEV=emmcroot0 \
+            ENABLE_INIT_RAMDISK=0 NO_DUMMY_RAMDISK=1 \
             OVERRIDE_CMDLINE="cpus=1 sweetlog=1 emmcrw=0 rd=emmcroot0 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 tb24=1 debug=0x8 -v keepsyms=1 wdt=-1 lavender" \
             bash shim/build.sh "$KERNEL"
           mv shim/out/shim-boot.img dist/shim-boot-ios27-1cpu.img
 
           # 3. Phase 2 normal iOS 27 boot image (rw root once iOS 27 rootfs is flashed to userdata)
           BOARD=lavender ROOTDEV=emmcroot0 \
+            ENABLE_INIT_RAMDISK=0 NO_DUMMY_RAMDISK=1 \
             OVERRIDE_CMDLINE="cpus=4 sweetlog=1 emmcrw=1 rootrw=1 rd=emmcroot0 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 tb24=1 sweetfb_noconsole=1 wdt=-1 lavender" \
             bash shim/build.sh "$KERNEL"
           mv shim/out/shim-boot.img dist/shim-boot-ios27.img
