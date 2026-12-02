@@ -4,6 +4,7 @@ __pycache__/
 *.dylib
 *.efi
 *.bin
+!/resources/lavender_dtb.bin
 *.mbn
 *.dtb
 *.ipsw
