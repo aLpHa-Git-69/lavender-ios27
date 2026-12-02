@@ -208,7 +208,7 @@ diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
  		OSSafeReleaseNULL(service);
  	} else {
  		IOLog("!BSD\n");
-@@ -791,9 +799,35 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+@@ -791,10 +799,36 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
  #endif /* __LP64__ */
  				(void)mdevadd(-1, ml_static_ptovirt(ramdParms[0]) >> 12, (unsigned int) (ramdParms[1] >> 12), 0);        /* Initialize it and pass back the device number */
  			}
@@ -226,7 +226,7 @@ diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
  			regEntry->release();                                                            /* Toss the entry */
  		}
  	}
-+
+ 
 +	if (strcmp(rdBootVar, "emmcroot0") == 0) {
 +		extern int lavender_sdhci_rootdev(dev_t *dev);
 +		extern void lavender_log_flush_sync(void);
@@ -241,6 +241,7 @@ diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
 +		*oflags = 0;
 +		goto iofrootx;
 +	}
- 
++
  //
  //	Now check if we are trying to root on a memory device
+ //

@@ -238,11 +238,7 @@ jobs:
 
           echo "=== Verifying payload command lines ==="
           for img in dist/shim-boot-ios27-diag.img dist/shim-boot-ios27-1cpu.img; do
-            python3 tools/lavender/payload_cmdline.py --image "$img" --require "rd=emmcroot0" --require "emmcrw=0" --require "-v"
-            if python3 tools/lavender/payload_cmdline.py --image "$img" | grep -q "emmcrw=1"; then
-              echo "::error::$img unexpectedly contains emmcrw=1!"
-              exit 1
-            fi
+            python3 tools/lavender/payload_cmdline.py --image "$img" --require "rd=emmcroot0" --require "emmcrw=0" --require=-v --reject "emmcrw=1"
           done
           python3 tools/lavender/payload_cmdline.py --image dist/shim-boot-ios27.img --require "rd=emmcroot0" --require "emmcrw=1" --require "rootrw=1"
 
