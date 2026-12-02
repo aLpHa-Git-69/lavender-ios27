@@ -60,10 +60,11 @@ jobs:
 
       - name: Shim host unit tests
         run: |
-          mkdir -p shim/out
-          clang -O2 -Wall -Ishim -DBOARD_LAVENDER -o shim/out/host_test shim/console.c shim/host_test.c && ./shim/out/host_test
-          clang -O2 -Wall -Ishim -o shim/out/loader_test shim/loader_test.c shim/loader.c && ./shim/out/loader_test
-          clang -O2 -Wall -Ishim -o shim/out/gic_test shim/gic_test.c && ./shim/out/gic_test
+          cd shim
+          mkdir -p out
+          clang -O2 -Wall -I. -DBOARD_LAVENDER -o out/host_test console.c host_test.c && ./out/host_test
+          clang -O2 -Wall -I. -o out/loader_test loader_test.c loader.c && ./out/loader_test
+          clang -O2 -Wall -I. -o out/gic_test gic_test.c && ./out/gic_test
 
       - name: Verify kernel overlay and patches round-trip
         run: kernel/verify.sh
@@ -78,12 +79,19 @@ jobs:
       - uses: actions/checkout@v5
       - name: Install Homebrew dependencies
         run: |
-          command -v gawk >/dev/null || brew install gawk
-          command -v xz >/dev/null || brew install xz
+          for pkg in gawk xz autoconf automake; do
+            case "$pkg" in
+              autoconf) cmd=autoreconf ;;
+              *) cmd=$pkg ;;
+            esac
+            command -v "$cmd" >/dev/null || brew install "$pkg"
+          done
           command -v python3.12 >/dev/null || brew install python@3.12
           python3.12 --version
           gawk --version | head -n 1
           xz --version | head -n 1
+          autoreconf --version | head -n 1
+          automake --version | head -n 1
           /usr/bin/xcrun --sdk iphoneos --show-sdk-path
           clang --version
 
