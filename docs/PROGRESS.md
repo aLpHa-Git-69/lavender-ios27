@@ -55,6 +55,22 @@ This document tracks every milestone from repository creation through GitHub Act
   - **Stopped at**: `bsd_init.c:951` (`panic: rootvp not authenticated after mounting`) after `vfs_mountroot()` mounted `userdata` read-only — expected in Phase 1 because `userdata` still holds iOS 16 HFSX (whereas `fs/apfs/apfs_vnops.c` already returns `0` for `FSIOC_KERNEL_ROOTAUTH`).
 
 ## Phase 2: iOS 27 Rootfs (`userdata`) & Userland Bring-Up
-- **ARMv8.0 Userland Requirement**: `arch/arm64/kernel/a64emu.c` currently emulates ARMv8.3+ instructions (`PAC*`/`AUT*`/`RCPC2`/`FJCVTZS`/`SB`) assuming ARMv8.2 cores. Before booting iOS 27 `arm64e` userland on SDM660 (ARMv8.0-A), extend `a64emu.c` with ARMv8.1/v8.2 LSE (`CAS*`, `LDADD*`, `LDCLR*`, `LDEOR*`, `LDSET*`, `SWP*`) and `LDAPR*` (`RCPC`) emulation and rebuild the kernel.
-- Workflow `.github/workflows/rootfs-ios27.yml` staged (`workflow_dispatch`) to package the iOS 27 (`iPhone12,1`) APFS sparse image (`ios27-root.simg`).
+- **ARMv8.0 Userland Emulation (`arch/arm64/kernel/a64emu.c`, `c566a1c`)**:
+  - Extended `hakios_a64emu` with sleepable mutex `a64emu_lse_mtx` and emulation for ARMv8.1/v8.2 LSE (`CAS*`, `CASP*`, `LDADD`, `LDCLR`, `LDEOR`, `LDSET`, `LDSMAX`, `LDSMIN`, `LDUMAX`, `LDUMIN`, `SWP`), `LDAPR*` (`RCPC`), and `DC CVAP`/`CVADP`.
+  - Passed `otool -tV` ARMv8.0 kernel audit (`0` LSE, `0` `MSR PAN`).
+- **Standalone `emmcroot0` + Embedded `/hakios` (`c566a1c`)**:
+  - Updated `init/stage0.c` to probe `/hakios/sbin/init` directly inside the root APFS volume before falling back to `/dev/md1`.
+  - Updated `darwin/tools/mkimage26.py`, `darwin/userland/env.sh`, and `darwin/userland/root26-darwin.sh` (`COMPILE_ONLY=1` / `SKIP_COMPILE=1`) to embed the `/hakios` overlay + launchd jobs into `System`.
+  - Added verbose Phase 2 boot image `shim-boot-ios27-rw-diag.img` (`cpus=4 sweetlog=1 emmcrw=1 rootrw=1 rd=emmcroot0 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 tb24=1 debug=0x8 -v keepsyms=1 wdt=-1 lavender`).
+- **Shim Boot Screen Reverted (`3b696f3`)**:
+  - Removed `shim/apple_logo.h` and `con_draw_apple_logo()`, restoring `con_clear(RED)` (`0xffff0000U`) solid red shim boot screen.
+- **Verified Phase 2 Rootfs Build (`rootfs-ios27.yml`, run [`47085573694`](https://github.com/aLpHa-Git-69/lavender-ios27/actions/runs/47085573694), `1e4984d`)**:
+  - Built iOS 27.2 (`24B119`, `iPhone12,1`) pruned standalone APFS image with `pacstrip` + `fips26.py` + embedded `/hakios` (`62,621` files, `3,207` arm64e Mach-Os rewritten, `612` launchd jobs, `37` LaunchAngels).
+  - Artifact `lavender-ios27-rootfs` (`15710341093`): `ios27-root.simg` (`4,506,169,948` bytes sparse from `4,524,724,224` bytes raw, SHA-256 `b38ad61090f0a1fd696e594d5f059f977a3d6302cebccb12d2415f2b9f5ecd2d`).
+- **Verified Phase 2 Kernel & Shim Build (`xnu-ios27.yml`, run [`47088099053`](https://github.com/aLpHa-Git-69/lavender-ios27/actions/runs/47088099053), `3b696f3`)**:
+  - `checks` (`28s`), `build-kernel` (`6m40s`), `pack-shim` (`35s`), `qemu-smoke` (`50s`) all passed; uploaded `lavender-ios27-boot-img` (`15710477491`, `26,305,200` bytes):
+    - `shim-boot-ios27-1cpu.img`: SHA-256 `631f447d32cca9a95b34775be163bae731f6ffb4b352196bd17bd6c95563b71a`
+    - `shim-boot-ios27-diag.img`: SHA-256 `ee3738d69790fb8d28f3ba8de317ea913feedf6d4fc9da06b87db637f501af1d`
+    - `shim-boot-ios27-rw-diag.img`: SHA-256 `8605987d3a8d8adf9f3e8d48f5ed5ffef9fa8702f2ce9c0e3a7465b27fc09033`
+    - `shim-boot-ios27.img`: SHA-256 `d14c53a647259332fcdbd9a97966401213c3df0be586f38fbb32e2376a91f3ab`
 - Metal / Adreno 512 GPU bring-up reference noted for Phase 2 userland/graphics work: https://github.com/aLpHa-Git-69/lavender-metal.git.
