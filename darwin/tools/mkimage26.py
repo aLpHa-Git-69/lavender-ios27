@@ -617,7 +617,7 @@ def main():
           f'.lproj directories, cache from {CACHE}')
     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
     if os.path.getsize(out[0]) > 0xffffffff:
-        if not METAL:
+        if not METAL and not embed_hakios:
             raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit')
         # (--metal: an image for the flash, which has no such limit)
         print(f'mkimage26: {os.path.getsize(out[0]) / 1e9:.2f} GB: for the flash only (darwin/tools/darwin-write.py), '

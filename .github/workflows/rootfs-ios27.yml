@@ -167,7 +167,8 @@ jobs:
           mkdir -p "$IOS" work
           chmod +x "$IOS"/obj/init "$IOS"/obj/stage0 "$IOS"/obj/child "$IOS"/obj/var_store \
             "$IOS"/obj/net_test "$IOS"/obj/rwtouch "$IOS"/obj/apfsrw_test "$IOS"/obj/torch_test \
-            "$IOS"/obj/record_test "$IOS"/obj/devname_test "$IOS"/obj/blue_test "$IOS"/obj/oslog 2>/dev/null || true
+            "$IOS"/obj/record_test "$IOS"/obj/devname_test "$IOS"/obj/blue_test "$IOS"/obj/oslog \
+            "$IOS"/obj/HakiosAudio 2>/dev/null || true
 
           echo "=== Downloading IPSW ==="
           curl -fL --retry 3 -o work/restore.ipsw "${{ inputs.ipsw_url }}"
@@ -180,6 +181,7 @@ jobs:
 
           echo "=== Building pacstrip & stripping dyld shared cache ==="
           cc -O2 -Iarch/arm64/tools arch/arm64/tools/pacstrip.c -o arch/arm64/tools/pacstrip -lcrypto
+          mkdir -p "$IOS/dyld-strip"
           arch/arm64/tools/pacstrip cache "$IOS/dyld-strip" "$IOS/dyld"/dyld_shared_cache_arm64e*
           python3 darwin/tools/fips26.py "$IOS/dyld-strip" "${{ inputs.fips_in }}" "${{ inputs.fips_mac }}"
 
@@ -199,7 +201,8 @@ jobs:
             WORK="$IOS/image-tree" python3 darwin/tools/mkimage26.py $PROFILE_FLAG "$IOS/ios27-root.apfs"
 
           echo "=== Reclaiming intermediate unpacked trees before img2simg ==="
-          rm -rf "$IOS/rootfs" "$IOS/cryptex" "$IOS/dyld" "$IOS/dyld-strip" "$IOS/image-tree"
+          rm -rf "$IOS/rootfs" "$IOS/cryptex" "$IOS/dyld" "$IOS/dyld-strip" "$IOS/image-tree" \
+            "$IOS/root26-darwin.apfs" "$IOS/flashboot.apfs"
           ls -lh "$IOS/ios27-root.apfs"
           df -h
 
@@ -214,3 +217,4 @@ jobs:
         with:
           name: lavender-ios27-rootfs
           path: out-rootfs/
+          compression-level: 0
