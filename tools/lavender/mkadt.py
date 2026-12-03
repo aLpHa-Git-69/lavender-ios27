@@ -10,9 +10,12 @@ import hashlib, os, struct, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adt  # noqa: E402
 
-# Kernel-managed RAM: strictly above Qualcomm XPU carve-outs and splash framebuffer (0x9d400000)
+# Kernel-managed RAM: strictly above Qualcomm XPU carve-outs and splash framebuffer (0x9d400000).
+# 3GB lavender DRAM ends at 0xfeac0000 (/proc/iomem: a0400000-feabffff), so 0x5e000000 (1504 MiB,
+# [0xa0000000..0xfe000000)) stays safely inside physical RAM on 3GB/4GB/6GB models while remaining
+# > 1 GiB so XNU selects 16 KiB pages.
 PHYS_BASE = 0xa0000000
-MEM_SIZE = 0x80000000  # 2 GiB (> 1 GiB so XNU selects 16 KiB pages; fits 3GB/4GB/6GB models)
+MEM_SIZE = 0x5e000000
 # /arm-io children are relative to this; it must not be 0 (serial_init bails)
 SOC_BASE = 0x01000000
 
@@ -63,14 +66,39 @@ QEMU_VTIMER_INTID = 27
 D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ipsw-x/d22ap.adt')
 
 
+PRODUCT_WIDTHS = {
+    1334: 750, 1792: 828, 2208: 1242, 2340: 1080, 2436: 1125,
+    2532: 1170, 2556: 1179, 2622: 1206, 2688: 1242, 2778: 1284,
+    2796: 1290, 2868: 1320,
+}
+
+
 def d22ap_product(path=D22AP_ADT):
-    """/product properties of an optional Apple ADT, without syscfg placeholders."""
+    """/product properties and haptics/camera subnodes of an optional Apple ADT, without syscfg placeholders."""
     if not os.path.exists(path):
-        return None
+        return None, [], None
     root, _ = adt.parse(open(path, 'rb').read())
+    skip = ('name', 'AAPL,phandle')
+    keep = lambda props: [
+        (k, v) for k, f, v in props
+        if not f and k not in skip and not v.startswith((b'syscfg/', b'macaddr/', b'zeroes/'))
+    ]
     for c in root.children:
         if dict((k, v) for k, f, v in c.props).get('name') == b'product\0':
-            return [(k, v) for k, f, v in c.props if not f and k not in ('name', 'AAPL,phandle')]
+            props = keep(c.props)
+            pdict = dict(props)
+            screen = None
+            if 'artwork-device-subtype' in pdict and 'artwork-scale-factor' in pdict:
+                h = int.from_bytes(pdict['artwork-device-subtype'][:4], 'little')
+                s = int.from_bytes(pdict['artwork-scale-factor'][:4], 'little')
+                if h in PRODUCT_WIDTHS and s:
+                    screen = (PRODUCT_WIDTHS[h], h, s)
+            subnodes = []
+            for sub in c.children:
+                sname = dict((k, v) for k, f, v in sub.props).get('name', b'').split(b'\0')[0].decode()
+                if sname in ('haptics', 'camera'):
+                    subnodes.append((sname, keep(sub.props)))
+            return props, subnodes, screen
     raise SystemExit(f'{path}: no /product node')
 
 
@@ -126,6 +154,13 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
     ph = lambda: ('AAPL,phandle', u32(next(phandle)))
     nvram = build_nvram_image()
 
+    if product_adt is not None and not os.path.isfile(product_adt):
+        raise FileNotFoundError(f'product ADT does not exist: {product_adt}')
+    product_props, product_subnodes, product_screen = (
+        d22ap_product(product_adt) if product_adt is not None else d22ap_product()
+    )
+    disp_w, disp_h, disp_scale = product_screen if product_screen else (fb_w, fb_h, 3)
+
     chosen = node('chosen', [
         ph(),
         ('darwin-board', cstr(cfg['name'])),
@@ -138,8 +173,8 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
         ('system-firmware-version', cstr(cfg['name'] + '-shim')),
         ('boot-manifest-hash', hashlib.sha384(cfg['manifest']).digest()),
         ('crypto-hash-method', cstr('sha2-384')),
-        ('display-scale', u32(3)),
-        ('display-size', u32(fb_w, fb_h)),
+        ('display-scale', u32(disp_scale)),
+        ('display-size', u32(disp_w, disp_h)),
         ('display-rotation', u32(0)),
         ('unique-chip-id', struct.pack('<Q', cfg['ecid'])),
         ('chip-id', u32(0x8015)),
@@ -228,8 +263,8 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(fb_w if native else 1125)),
-            ('canvas-height', u32(fb_h if native else 2436)),
+            ('canvas-width', u32(disp_w if product_screen else (fb_w if native else 1125))),
+            ('canvas-height', u32(disp_h if product_screen else (fb_h if native else 2436))),
         ])])
 
     fbcon = node('sweet-fbcon', [
@@ -263,12 +298,10 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
         ('opposed-power-vol-buttons', u32(1)),
     ])
 
-    if product_adt is not None and not os.path.isfile(product_adt):
-        raise FileNotFoundError(f'product ADT does not exist: {product_adt}')
-    product_props = d22ap_product(product_adt) if product_adt is not None else d22ap_product()
     if product_props:
         product_props = [(k, cstr('sRGB') if k == 'artwork-display-gamut' else v) for k, v in product_props]
-    product = node('product', [ph()] + (product_props or []))
+    product_children = [node(sname, [ph()] + sprops) for sname, sprops in product_subnodes]
+    product = node('product', [ph()] + (product_props or []), product_children)
 
     return node('device-tree', [
         ph(),
