@@ -229,7 +229,14 @@ jobs:
             bash shim/build.sh "$KERNEL"
           mv shim/out/shim-boot.img dist/shim-boot-ios27-1cpu.img
 
-          # 3. Phase 2 normal iOS 27 boot image (rw root once iOS 27 rootfs is flashed to userdata)
+          # 3. Phase 2 verbose diagnostic rw boot image (emmcrw=1 rootrw=1 + -v live console for stage0/init/launchd)
+          BOARD=lavender ROOTDEV=emmcroot0 \
+            ENABLE_INIT_RAMDISK=0 NO_DUMMY_RAMDISK=1 \
+            OVERRIDE_CMDLINE="cpus=4 sweetlog=1 emmcrw=1 rootrw=1 rd=emmcroot0 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 tb24=1 debug=0x8 -v keepsyms=1 wdt=-1 lavender" \
+            bash shim/build.sh "$KERNEL"
+          mv shim/out/shim-boot.img dist/shim-boot-ios27-rw-diag.img
+
+          # 4. Phase 2 normal iOS 27 boot image (rw root, quiet console once boot is stable)
           BOARD=lavender ROOTDEV=emmcroot0 \
             ENABLE_INIT_RAMDISK=0 NO_DUMMY_RAMDISK=1 \
             OVERRIDE_CMDLINE="cpus=4 sweetlog=1 emmcrw=1 rootrw=1 rd=emmcroot0 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 tb24=1 sweetfb_noconsole=1 wdt=-1 lavender" \
@@ -240,6 +247,7 @@ jobs:
           for img in dist/shim-boot-ios27-diag.img dist/shim-boot-ios27-1cpu.img; do
             python3 tools/lavender/payload_cmdline.py --image "$img" --require "rd=emmcroot0" --require "emmcrw=0" --require=-v --reject "emmcrw=1"
           done
+          python3 tools/lavender/payload_cmdline.py --image dist/shim-boot-ios27-rw-diag.img --require "rd=emmcroot0" --require "emmcrw=1" --require "rootrw=1" --require=-v
           python3 tools/lavender/payload_cmdline.py --image dist/shim-boot-ios27.img --require "rd=emmcroot0" --require "emmcrw=1" --require "rootrw=1"
 
           (cd dist && sha256sum shim-boot-ios27*.img > SHA256SUMS)

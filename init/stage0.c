@@ -24,7 +24,12 @@ main(int argc, char **argv, char **envp)
 		close(fd);
 	}
 
-	if (mount("apfs", "/hakios", MNT_RDONLY, (void *)"/dev/md1") != 0) {
+	int probe = open(init_argv[0], O_RDONLY, 0);
+	if (probe >= 0) {
+		close(probe);
+		execve(init_argv[0], init_argv, envp);
+		printf("stage0: cannot run %s: %s\n", init_argv[0], strerror(errno));
+	} else if (mount("apfs", "/hakios", MNT_RDONLY, (void *)"/dev/md1") != 0) {
 		printf("stage0: cannot mount /dev/md1 on /hakios: %s\n", strerror(errno));
 	} else {
 		execve(init_argv[0], init_argv, envp);

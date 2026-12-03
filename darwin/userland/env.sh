@@ -15,7 +15,7 @@
 IOS_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 # shellcheck source=../../kernel/env.sh
 source "$IOS_REPO/kernel/env.sh"
-[ -x "$XNUDEPS/host/bin/xnu-clang" ] || { echo "the cross compiler is made by kernel/build.sh: build the kernel first" >&2; exit 1; }
+[ "${SKIP_COMPILE:-0}" = 1 ] || [ -x "$XNUDEPS/host/bin/xnu-clang" ] || { echo "the cross compiler is made by kernel/build.sh: build the kernel first" >&2; exit 1; }
 US=$IOS_REPO/userland/userland
 # the image's configuration: build.config.darwin27 at the repository's top (with build.config.common), or the file
 # there that DARWIN_BUILD_CONFIG names; what the environment sets already is kept

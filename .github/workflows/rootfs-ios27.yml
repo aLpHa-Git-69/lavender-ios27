@@ -4,21 +4,27 @@ on:
   workflow_dispatch:
     inputs:
       ipsw_url:
-        description: Direct URL to iOS 27 IPSW (e.g. iPhone12,1 Restore IPSW)
-        required: true
+        description: Direct URL to iOS 27 IPSW (default iPhone12,1 27.2 / 24B119 Restore IPSW)
+        required: false
+        default: "https://updates.cdn-apple.com/2026FallFCS/22a2de9b-5ef9-44b7-9ace-62f861167fd8/iPhone12,1_27.2_24B119_Restore.ipsw"
+        type: string
+      build_id:
+        description: iOS build ID for inj26.sh hook offsets (24B119 = iOS 27.2)
+        required: false
+        default: "24B119"
         type: string
       fips_in:
-        description: Corecrypto FIPS "In variable" 64-hex hash (leave default for 27.2/24B119)
+        description: Corecrypto FIPS "In variable" 64-hex hash (24B119 default)
         required: false
         default: "AE2C707EB9149A03BA76C9B332CA5C2FBF758191271C221E28EACA40D8065C18"
         type: string
       fips_mac:
-        description: Corecrypto FIPS "MAC generated" 64-hex hash (leave default for 27.2/24B119)
+        description: Corecrypto FIPS "MAC generated" 64-hex hash (24B119 default)
         required: false
         default: "F0BBB5196E13FC74FEF80014965B915B0882AD557535BCAA07E34BA4959771D1"
         type: string
       profile:
-        description: Rootfs size profile (--prune recommended for lavender 4GB/6GB RAM)
+        description: Rootfs size profile (prune fits well within lavender 4GB/6GB RAM)
         required: false
         default: prune
         type: choice
@@ -31,41 +37,152 @@ permissions:
   contents: read
 
 jobs:
+  build-userland:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install userland build tools
+        run: |
+          command -v ldid >/dev/null || brew install ldid
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          command -v python3.12 >/dev/null || brew install python@3.12
+          ldid --version 2>&1 | head -n 1 || true
+          /usr/bin/xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Build Darwin 27 HakiOS binaries & injected dylibs (stage0, init, libhakios*)
+        run: |
+          XCODE_SDK=$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path)
+          XCODE_LD=$(/usr/bin/xcrun --sdk iphoneos --find ld)
+          XCODE_CLANG_DIR=$(dirname "$(/usr/bin/xcrun --sdk iphoneos --find clang)")
+
+          DEPS="${{ runner.temp }}/xnu-deps"
+          mkdir -p "$DEPS/host/bin"
+          ln -sfn "$PWD/kernel/host/xnu-clang" "$DEPS/host/bin/xnu-clang"
+          ln -sfn "$PWD/kernel/host/xnu-clang" "$DEPS/host/bin/xnu-clang++"
+          ln -sfn "$XCODE_LD" "$DEPS/host/bin/ld64"
+          ln -sfn "$PWD/kernel/deps/hostinc" "$DEPS/hostinc"
+          echo "$XCODE_CLANG_DIR" > "$DEPS/host/clang-dir"
+
+          # Provide PrivateFrameworks/CMPhoto.tbd stub when absent in public Xcode SDK
+          PRIV_SDK="${{ runner.temp }}/priv-sdk"
+          rm -rf "$PRIV_SDK"
+          mkdir -p "$PRIV_SDK/System/Library/PrivateFrameworks/CMPhoto.framework"
+          for item in "$XCODE_SDK"/*; do
+            base=$(basename "$item")
+            [ "$base" = "System" ] || ln -sfn "$item" "$PRIV_SDK/$base"
+          done
+          mkdir -p "$PRIV_SDK/System/Library"
+          for item in "$XCODE_SDK/System/Library"/*; do
+            base=$(basename "$item")
+            [ "$base" = "PrivateFrameworks" ] || ln -sfn "$item" "$PRIV_SDK/System/Library/$base"
+          done
+          if [ -d "$XCODE_SDK/System/Library/PrivateFrameworks" ]; then
+            for item in "$XCODE_SDK/System/Library/PrivateFrameworks"/*; do
+              base=$(basename "$item")
+              [ "$base" = "CMPhoto.framework" ] || ln -sfn "$item" "$PRIV_SDK/System/Library/PrivateFrameworks/$base"
+            done
+          fi
+          cat > "$PRIV_SDK/System/Library/PrivateFrameworks/CMPhoto.framework/CMPhoto.tbd" <<'TBD'
+          --- !tapi-tbd
+          tbd-version:     4
+          targets:         [ arm64-ios, arm64e-ios ]
+          install-name:    '/System/Library/PrivateFrameworks/CMPhoto.framework/CMPhoto'
+          exports:
+            - targets:         [ arm64-ios, arm64e-ios ]
+              symbols:         [ _CMPhotoDecompressionContainerCreateImageForIndex,
+                                 _CMPhotoDecompressionContainerCreateThumbnailImageForIndex,
+                                 _CMPhotoDecompressionContainerDecodeImageForIndexAsync,
+                                 _CMPhotoDecompressionContainerDecodeImageForIndexAsyncF ]
+          ...
+          TBD
+
+          IOS_DIR="${{ runner.temp }}/ios27"
+          mkdir -p "$IOS_DIR/obj"
+          export XNUDEPS="$DEPS"
+          export DARWIN_SDK="$PRIV_SDK"
+          export DARWIN_LD="$XCODE_LD"
+          export IOS="$IOS_DIR"
+          export OBJ="$IOS_DIR/obj"
+          export BOARD="lavender"
+          export BUILD="${{ inputs.build_id }}"
+
+          bash darwin/userland/inj26.sh
+          COMPILE_ONLY=1 bash darwin/userland/root26-darwin.sh
+
+          mkdir -p out-obj
+          cp -a "$OBJ"/. out-obj/
+          ls -lh out-obj/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hakios-userland-obj
+          path: out-obj/
+
   build-rootfs:
     runs-on: ubuntu-24.04
+    needs: build-userland
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
+
+      - name: Reclaim runner disk space for IPSW unpack
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift || true
+          df -h
+
       - name: Install IPSW & APFS packaging tools
         run: |
           for attempt in 1 2 3; do
             if sudo timeout 240 apt-get update -q &&
-               sudo timeout 240 apt-get install -y -q curl unzip p7zip-full clang lld llvm python3 wget; then
-              exit 0
+               sudo timeout 240 apt-get install -y -q curl unzip 7zip clang lld llvm libssl-dev python3 jq; then
+              break
             fi
+            [ "$attempt" -lt 3 ] || exit 1
             echo "attempt $attempt failed; waiting"
-            sleep $((attempt * 30))
+            sleep $((attempt * 20))
           done
-          IPSW_VER="3.1.580"
-          curl -fsSL -o /tmp/ipsw.tar.gz "https://github.com/blacktop/ipsw/releases/download/v${IPSW_VER}/ipsw_${IPSW_VER}_linux_x86_64.tar.gz" || true
-          if [ -s /tmp/ipsw.tar.gz ]; then
-            sudo tar -xzf /tmp/ipsw.tar.gz -C /usr/local/bin ipsw
-          else
-            echo "::warning::Install blacktop/ipsw binary if IPSW uses .aea encryption."
-          fi
+          sudo ln -sfn "$(command -v 7zz)" /usr/local/bin/7z
+          7z | head -n 4
 
-      - name: Unpack IPSW and patch userland for ARMv8.0 / non-PAC execution
+          IPSW_URL=$(curl -fsSL https://api.github.com/repos/blacktop/ipsw/releases/latest \
+            | jq -r '.assets[] | select(.name | test("linux_x86_64\\.tar\\.gz$")) | .browser_download_url' | head -n 1)
+          echo "Downloading ipsw from: $IPSW_URL"
+          curl -fsSL -o /tmp/ipsw.tar.gz "$IPSW_URL"
+          sudo tar -xzf /tmp/ipsw.tar.gz -C /usr/local/bin ipsw
+          rm -f /tmp/ipsw.tar.gz
+          ipsw version
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: hakios-userland-obj
+          path: ${{ runner.temp }}/ios27/obj
+
+      - name: Unpack IPSW, patch dyld shared cache, and build standalone APFS rootfs
         env:
-          IOS: ${{ github.workspace }}/ios27
+          IOS: ${{ runner.temp }}/ios27
         run: |
           mkdir -p "$IOS" work
-          curl -fL -o work/restore.ipsw "${{ inputs.ipsw_url }}"
+          chmod +x "$IOS"/obj/init "$IOS"/obj/stage0 "$IOS"/obj/child "$IOS"/obj/var_store \
+            "$IOS"/obj/net_test "$IOS"/obj/rwtouch "$IOS"/obj/apfsrw_test "$IOS"/obj/torch_test \
+            "$IOS"/obj/record_test "$IOS"/obj/devname_test "$IOS"/obj/blue_test "$IOS"/obj/oslog 2>/dev/null || true
+
+          echo "=== Downloading IPSW ==="
+          curl -fL --retry 3 -o work/restore.ipsw "${{ inputs.ipsw_url }}"
+          ls -lh work/restore.ipsw
+
+          echo "=== Unpacking IPSW ==="
           bash darwin/tools/unpack.sh work/restore.ipsw "$IOS"
           rm -f work/restore.ipsw
+          df -h
 
-          clang -O2 -Iarch/arm64/tools arch/arm64/tools/pacstrip.c -o /tmp/pacstrip
-          /tmp/pacstrip cache "$IOS/dyld-strip" "$IOS/dyld"/dyld_shared_cache_arm64e*
+          echo "=== Building pacstrip & stripping dyld shared cache ==="
+          cc -O2 -Iarch/arm64/tools arch/arm64/tools/pacstrip.c -o arch/arm64/tools/pacstrip -lcrypto
+          arch/arm64/tools/pacstrip cache "$IOS/dyld-strip" "$IOS/dyld"/dyld_shared_cache_arm64e*
           python3 darwin/tools/fips26.py "$IOS/dyld-strip" "${{ inputs.fips_in }}" "${{ inputs.fips_mac }}"
+
+          echo "=== Staging /hakios overlay & launchd jobs ==="
+          SKIP_COMPILE=1 SHARE=1 BOARD=lavender OBJ="$IOS/obj" bash darwin/userland/root26-darwin.sh
 
           PROFILE_FLAG=""
           if [ "${{ inputs.profile }}" = "prune" ]; then
@@ -74,19 +191,22 @@ jobs:
             PROFILE_FLAG="--min"
           fi
 
-          # Note: full SpringBoard launch also benefits from darwin/userland/inj26.sh + root26-darwin.sh
-          # built with the iOS SDK & theos; this workflow packages the base APFS rootfs & dyld cache.
-          PACSTRIP=/tmp/pacstrip WORK="$IOS/image-tree" \
-            python3 darwin/tools/mkimage26.py $PROFILE_FLAG "$IOS/ios27-root.apfs"
+          echo "=== Building APFS rootfs with embedded /hakios ==="
+          OBJ="$IOS/obj" STAGE0="$IOS/obj/stage0" LAUNCHDAEMONS="$IOS/jobs26" \
+            EMBED_HAKIOS="$IOS/root26-darwin-tree" PACSTRIP="$PWD/arch/arm64/tools/pacstrip" \
+            WORK="$IOS/image-tree" python3 darwin/tools/mkimage26.py $PROFILE_FLAG "$IOS/ios27-root.apfs"
 
-      - name: Convert APFS rootfs to Android sparse image
-        env:
-          IOS: ${{ github.workspace }}/ios27
-        run: |
+          echo "=== Reclaiming intermediate unpacked trees before img2simg ==="
+          rm -rf "$IOS/rootfs" "$IOS/cryptex" "$IOS/dyld" "$IOS/dyld-strip" "$IOS/image-tree"
+          ls -lh "$IOS/ios27-root.apfs"
+          df -h
+
           mkdir -p out-rootfs
           python3 tools/lavender/img2simg.py "$IOS/ios27-root.apfs" out-rootfs/ios27-root.simg
+          rm -f "$IOS/ios27-root.apfs"
           (cd out-rootfs && sha256sum ios27-root.simg > SHA256SUMS)
-          ls -lh out-rootfs/ios27-root.simg
+          ls -lh out-rootfs/
+          cat out-rootfs/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:

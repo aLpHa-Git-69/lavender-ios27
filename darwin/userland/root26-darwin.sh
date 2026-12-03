@@ -37,11 +37,14 @@ JOBS=${JOBS-"
 # system configuration's ComputerName, which bluetoothd follows and names its radio by; it has no Mach service, only
 # its sockets, so it is named here rather than left to mkjobs.py --rest. devname_test sets and reads the name.)
 [ -f "$OBJ/libhakios.dylib" ] || { echo "root26-darwin.sh: no libraries in $OBJ: darwin/userland/inj26.sh first" >&2; exit 1; }
-[ -s "$IOS/var.skel" ] || { echo "root26-darwin.sh: no $IOS/var.skel: darwin/tools/unpack.sh makes it" >&2; exit 1; }
+if [ "${COMPILE_ONLY:-0}" != 1 ]; then
+	[ -s "$IOS/var.skel" ] || { echo "root26-darwin.sh: no $IOS/var.skel: darwin/tools/unpack.sh makes it" >&2; exit 1; }
+fi
 
 # --- our programs ------------------------------------------------------------------------------------
 # process 1 and the job runner (init), and the system image's /sbin/launchd (stage0, which mounts this
 # image on /hakios and starts init): static, without libc or dyld (libmini)
+if [ "${SKIP_COMPILE:-0}" != 1 ]; then
 CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
 LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
 $CC -I"$RN/../lib/libmini" -c "$RN/../lib/libmini/mini.c" -o "$OBJ/mini.o"
@@ -82,6 +85,18 @@ pac_strip "$OBJ/blue_test"
 $DYN -fobjc-arc -framework Foundation -o "$OBJ/oslog" "$RN/userland/oslog/oslog.m"
 pac_strip "$OBJ/oslog"
 "$LDID" -S"$RN/userland/oslog/oslog.entitlements" "$OBJ/oslog"
+for f in "$OBJ"/init "$OBJ"/stage0 "$OBJ"/child "$OBJ"/var_store "$OBJ"/net_test "$OBJ"/rwtouch "$OBJ"/apfsrw_test "$OBJ"/torch_test "$OBJ"/record_test "$OBJ"/devname_test "$OBJ"/blue_test "$OBJ"/oslog "$OBJ"/*.dylib "$OBJ"/HakiosAudio; do
+	[ -f "$f" ] || continue
+	ENT_TMP=$(mktemp)
+	"$LDID" -e "$f" > "$ENT_TMP" 2>/dev/null || : > "$ENT_TMP"
+	if [ -s "$ENT_TMP" ]; then "$LDID" -Cadhoc -S"$ENT_TMP" "$f"; else "$LDID" -Cadhoc -S "$f"; fi
+	rm -f "$ENT_TMP"
+done
+if [ "${COMPILE_ONLY:-0}" = 1 ]; then
+	echo "root26-darwin.sh: COMPILE_ONLY=1 done ($OBJ)"
+	exit 0
+fi
+fi
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
@@ -102,7 +117,9 @@ for f in ${EXTRA_BIN:-}; do
 done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
 cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
-"$LDID" -S "$T/bin/apfsrw_test"
+if [ "${SKIP_COMPILE:-0}" != 1 ] || command -v "$LDID" >/dev/null 2>&1; then
+	"$LDID" -S "$T/bin/apfsrw_test"
+fi
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
@@ -262,6 +279,7 @@ cp "$US/launchd/demo.plist" "$J/"
 # signature marked ad hoc (CodeDirectory flag CS_ADHOC) for one. Our programs are either unsigned or
 # signed by ldid -S, which leaves the flags 0: every Mach-O here is signed again with -Cadhoc, keeping the
 # entitlements it has.
+if [ "${SKIP_COMPILE:-0}" != 1 ] || command -v "$LDID" >/dev/null 2>&1; then
 ENT=$(mktemp)
 python3 - "$T" <<'PY' | while read -r f; do
 import os, struct, sys
@@ -280,6 +298,7 @@ PY
 	echo "  signed ad hoc: ${f#$T/}"
 done
 rm -f "$ENT"
+fi
 # The audio server (audiomxd, Darwin 26's) with its output device above: volume, the slider in Control Center and the
 # sound of a timer depend on it. bluetoothd stays enabled: without it audiomxd asks for com.apple.bluetooth.xpc
 # thousands of times a second.

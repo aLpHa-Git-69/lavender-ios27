@@ -609,6 +609,10 @@ def main():
             print(f'mkimage26: sapd + SAP cache placed at /usr/local/sapd (from {sapd_dir})')
         else:
             print(f'mkimage26: SAPD_DIR={sapd_dir} has no sapd-ios/sap-cache; sapd left out', file=sys.stderr)
+    embed_hakios = os.environ.get('EMBED_HAKIOS')
+    if embed_hakios and os.path.isdir(embed_hakios):
+        shutil.copytree(embed_hakios, os.path.join(WORK, IMAGE_ROOT), symlinks=True, dirs_exist_ok=True)
+        print(f'mkimage26: embedded /{IMAGE_ROOT} from {embed_hakios}')
     print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
           f'.lproj directories, cache from {CACHE}')
     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
