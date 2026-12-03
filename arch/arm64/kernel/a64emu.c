@@ -290,7 +290,7 @@ emulate(arm_context_t *context, uint32_t instr, unsigned *kind)
 		set_saved_state_pc(ss, pc + 4);
 		return true;
 	}
-	if ((instr & 0xbfe07c00U) == 0x08207c00U) {                     /* CASP, CASPA, CASPL, CASPAL */
+	if ((instr & 0xbfa07c00U) == 0x08207c00U) {                     /* CASP, CASPA, CASPL, CASPAL */
 		unsigned size = (instr & (1U << 30)) ? 8U : 4U;
 		uint64_t mask = (size == 8) ? ~0ULL : 0xffffffffULL;
 		uint64_t addr = xreg(ss, rn, true);
