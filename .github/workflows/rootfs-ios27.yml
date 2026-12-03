@@ -142,8 +142,10 @@ jobs:
             echo "attempt $attempt failed; waiting"
             sleep $((attempt * 20))
           done
-          sudo ln -sfn "$(command -v 7zz)" /usr/local/bin/7z
-          7z | head -n 4
+          SEVENZ=$(command -v 7zz || command -v 7z)
+          [ -n "$SEVENZ" ] || { echo "missing 7zip"; exit 1; }
+          command -v 7z >/dev/null || sudo ln -sfn "$SEVENZ" /usr/local/bin/7z
+          7z 2>&1 | head -n 4 || true
 
           IPSW_URL=$(curl -fsSL https://api.github.com/repos/blacktop/ipsw/releases/latest \
             | jq -r '.assets[] | select(.name | test("linux_x86_64\\.tar\\.gz$")) | .browser_download_url' | head -n 1)
