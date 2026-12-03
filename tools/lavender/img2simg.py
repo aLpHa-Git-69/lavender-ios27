@@ -43,7 +43,7 @@ def convert(source, target, block=4096):
     blocks = size // block
     if blocks > UINT32_MAX:
         raise ValueError("raw image exceeds the sparse format's block count")
-    max_raw = (UINT32_MAX - CHUNK.size) // block
+    max_raw = min((64 << 20) // block, (UINT32_MAX - CHUNK.size) // block)
     runs = []  # (fill word or None for RAW, number of blocks)
     step = READ_SIZE // block * block
     with source.open("rb") as image:
