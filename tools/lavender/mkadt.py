@@ -12,7 +12,7 @@ import adt  # noqa: E402
 
 # Kernel-managed RAM: strictly above Qualcomm XPU carve-outs and splash framebuffer (0x9d400000)
 PHYS_BASE = 0xa0000000
-MEM_SIZE = 0x40000000  # 1 GiB safe budget across 3GB/4GB/6GB RAM models
+MEM_SIZE = 0x80000000  # 2 GiB (> 1 GiB so XNU selects 16 KiB pages; fits 3GB/4GB/6GB models)
 # /arm-io children are relative to this; it must not be 0 (serial_init bails)
 SOC_BASE = 0x01000000
 
