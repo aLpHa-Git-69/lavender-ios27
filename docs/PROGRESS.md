@@ -46,6 +46,15 @@ This document tracks every milestone from repository creation through GitHub Act
   - **Stopped at**: `IOPlatformExpert.cpp:1741` — `Assertion failed: gOptionsEntry != NULL`.
   - **Fix (`v2`)**: Updated `tools/lavender/mkadt.py` to emit `/options`, always include `/product`, add `/chosen` boot-manifest properties (`secure-boot`, `production-cert`, `development-cert`, `software-behavior`), and add root device properties (`platform-name`, `serial-number`, `mlb-serial-number`, `model-number`, `region-info`, `regulatory-model-number`).
 
-## Phase 2: iOS 27 Rootfs (`userdata`)
-- Workflow `.github/workflows/rootfs-ios27.yml` staged (`workflow_dispatch`). Execution deferred until Phase 1 confirms Darwin 27 kernel reaches userland mount / panic on `lavender`.
+- **Test #2 (`shim-boot-ios27-diag-v2.img`, `0255ae9`) — Phase 1 COMPLETE**:
+  - **Passed**:
+    - `GenericARMPE: platform "N104AP"`, `GenericARMCPU: cpu 0..3 (phys id 0x100..0x103)`, `GenericARMPE: all started: 4 processors running`.
+    - `MiniIOMobileFramebuffer: display 1080x2340 on a panel of 1080x2340 (4320 bytes per row)`.
+    - `LAVENDER SDHCI` / `WHYRED SDHCI`: `HOST_VERSION 0x6602`, Samsung eMMC `DD68MB`, 25 MHz 8-bit HS + ADMA2 (`16871 KiB/s`), `system` (`0x220000`, `3584 MiB`), `userdata` (`0xec0000`, `22267 MiB`, read-only), `BSD root: emmcroot0, major 1, minor 0`.
+    - `LAVENDER LOG: console log flusher active on SYSTEM partition`.
+  - **Stopped at**: `bsd_init.c:951` (`panic: rootvp not authenticated after mounting`) after `vfs_mountroot()` mounted `userdata` read-only — expected in Phase 1 because `userdata` still holds iOS 16 HFSX (whereas `fs/apfs/apfs_vnops.c` already returns `0` for `FSIOC_KERNEL_ROOTAUTH`).
+
+## Phase 2: iOS 27 Rootfs (`userdata`) & Userland Bring-Up
+- **ARMv8.0 Userland Requirement**: `arch/arm64/kernel/a64emu.c` currently emulates ARMv8.3+ instructions (`PAC*`/`AUT*`/`RCPC2`/`FJCVTZS`/`SB`) assuming ARMv8.2 cores. Before booting iOS 27 `arm64e` userland on SDM660 (ARMv8.0-A), extend `a64emu.c` with ARMv8.1/v8.2 LSE (`CAS*`, `LDADD*`, `LDCLR*`, `LDEOR*`, `LDSET*`, `SWP*`) and `LDAPR*` (`RCPC`) emulation and rebuild the kernel.
+- Workflow `.github/workflows/rootfs-ios27.yml` staged (`workflow_dispatch`) to package the iOS 27 (`iPhone12,1`) APFS sparse image (`ios27-root.simg`).
 - Metal / Adreno 512 GPU bring-up reference noted for Phase 2 userland/graphics work: https://github.com/aLpHa-Git-69/lavender-metal.git.
