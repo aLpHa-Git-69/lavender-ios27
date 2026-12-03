@@ -48,6 +48,7 @@
 #include "board.h"
 #include "kconfig.h"
 #include "kernel.h"
+#include "log.h"
 #include "time.h"
 
 #define LAVENDER_TLMM_BASE	0x03000000ULL	/* vendor DTS: pinctrl@03000000 */
@@ -458,14 +459,14 @@ nvt_params(uint8_t addr, uint8_t p[17], unsigned *max, uint32_t *w, uint32_t *h)
 		p[i] = 0;
 	}
 	err = nvt_read_xdata(addr, NVT_XDATA_BUF, NVT_XDATA_FWINFO, p, 17);
-	printf("LAVENDER TOUCH: nvt fwinfo err=%d: ver=%02x/%02x xnum=%u ynum=%u w=%u h=%u buttons=%u\n",
+	hakios_say("LAVENDER TOUCH: nvt fwinfo err=%d: ver=%02x/%02x xnum=%u ynum=%u w=%u h=%u buttons=%u\n",
 	    err, p[0], p[1], p[2], p[3],
 	    ((unsigned)p[4] << 8) | p[5], ((unsigned)p[6] << 8) | p[7], p[10]);
 	if (err) {
 		return err;
 	}
 	if ((unsigned)p[0] + p[1] != 0xffu) {
-		printf("LAVENDER TOUCH: nvt fwinfo invalid\n");
+		hakios_say("LAVENDER TOUCH: nvt fwinfo invalid\n");
 		return EIO;
 	}
 	*w = ((uint32_t)p[4] << 8) | p[5];
@@ -530,21 +531,21 @@ lavender_touch_reinit(void)
 		addr = 0x01;
 	}
 	if (addr == 0) {
-		printf("LAVENDER TOUCH: reinit no ack\n");
+		hakios_say("LAVENDER TOUCH: reinit no ack\n");
 		return ENXIO;
 	}
 	if (nvt_params(addr, p, &max, &w, &h) != 0) {
-		printf("LAVENDER TOUCH: reinit params failed at 0x%02x\n", addr);
+		hakios_say("LAVENDER TOUCH: reinit params failed at 0x%02x\n", addr);
 		return EIO;
 	}
 	if (nvt_set_xdata(addr, NVT_XDATA_BUF) != 0) {
-		printf("LAVENDER TOUCH: reinit xdata failed\n");
+		hakios_say("LAVENDER TOUCH: reinit xdata failed\n");
 		return EIO;
 	}
 	touch_fw_addr = addr;
 	touch_max_x = w;
 	touch_max_y = h;
-	printf("LAVENDER TOUCH: reinit ok at 0x%02x, %ux%u\n", addr, w, h);
+	hakios_say("LAVENDER TOUCH: reinit ok at 0x%02x, %ux%u\n", addr, w, h);
 	return 0;
 }
 
@@ -566,6 +567,7 @@ lavender_touch_thread(__unused void *arg, __unused wait_result_t wr)
 	uint32_t us = 0;
 	uint32_t reinit_s = 0;
 	uint64_t last_idle_read = 0;
+	unsigned consec_err = 0;
 
 	thread_set_thread_name(current_thread(), "lavender-touch");
 	touch_timebase_init();
@@ -591,7 +593,7 @@ lavender_touch_thread(__unused void *arg, __unused wait_result_t wr)
 		}
 		uint64_t t1 = mach_absolute_time();
 
-		printf("LAVENDER TOUCH: timing: 50x spin(1) = %llu us; half bit %u us; flip=%u\n",
+		hakios_say("LAVENDER TOUCH: timing: 50x spin(1) = %llu us; half bit %u us; flip=%u\n",
 		    (unsigned long long)touch_abs_to_us(t1 - t0),
 		    touch_half_bit_us, touch_flip);
 		st_start = mach_absolute_time();
@@ -608,17 +610,17 @@ lavender_touch_thread(__unused void *arg, __unused wait_result_t wr)
 		if (reinit_s > 600u) {
 			reinit_s = 600u;
 		}
-		printf("LAVENDER TOUCH: waiting %u s for panel init\n", reinit_s);
+		hakios_say("LAVENDER TOUCH: waiting %u s for panel init\n", reinit_s);
 		sleep_ms(reinit_s * 1000u);
-		printf("LAVENDER TOUCH: reinit after panel init\n");
+		hakios_say("LAVENDER TOUCH: reinit after panel init\n");
 		(void)lavender_touch_reinit();
 	}
 
 	if (nvt_set_xdata(touch_fw_addr, NVT_XDATA_BUF) != 0) {
-		printf("LAVENDER TOUCH: poll xdata select failed\n");
+		hakios_say("LAVENDER TOUCH: poll xdata select failed\n");
 	}
 	irq_level = touch_irq_ready ? pin_read(&touch_irq) : 1;
-	printf("LAVENDER TOUCH: poll thread ready at 0x%02x (%ux%u, irq=%d pp=%d irq_gate=%u idle=%u ms)\n",
+	hakios_say("LAVENDER TOUCH: poll thread ready at 0x%02x (%ux%u, irq=%d pp=%d irq_gate=%u idle=%u ms)\n",
 	    touch_fw_addr, touch_max_x, touch_max_y, irq_level,
 	    touch_scl_pushpull, irq_gate, idle_ms);
 
@@ -672,6 +674,13 @@ lavender_touch_thread(__unused void *arg, __unused wait_result_t wr)
 		}
 		if (err) {
 			st_err++;
+			if (++consec_err == 5u) {
+				(void)i2c_clear_bus();
+				(void)nvt_set_xdata(touch_fw_addr, NVT_XDATA_BUF);
+				consec_err = 0;
+			}
+		} else {
+			consec_err = 0;
 		}
 
 		if (err == 0) {
@@ -735,7 +744,7 @@ lavender_touch_thread(__unused void *arg, __unused wait_result_t wr)
 
 		if (mach_absolute_time() - st_start >= touch_abs_per_us * 10000000ull) {
 			if (st_events || st_err || st_quiet < 6u) {
-				printf("LAVENDER TOUCH: 10s frames %u (full %u) err %u avg %llu us max %llu us "
+				hakios_say("LAVENDER TOUCH: 10s frames %u (full %u) err %u avg %llu us max %llu us "
 				    "events %u contacts %u; line rise %u us per release\n",
 				    st_frames, st_full, st_err,
 				    st_frames ? (unsigned long long)touch_abs_to_us(st_sum / st_frames) : 0ull,
@@ -766,7 +775,7 @@ lavender_touch_start_thread(void)
 	}
 	kr = kernel_thread_start(lavender_touch_thread, NULL, &thread);
 	if (kr != KERN_SUCCESS) {
-		printf("LAVENDER TOUCH: poll thread failed %d\n", kr);
+		hakios_say("LAVENDER TOUCH: poll thread failed %d\n", kr);
 		return;
 	}
 	touch_thread_started = 1;
@@ -791,11 +800,11 @@ lavender_touch_init(void)
 		return;
 	}
 	if (PE_parse_boot_argn("sweetouchi2c", &on, sizeof(on)) && !on) {
-		printf("LAVENDER TOUCH: disabled by sweetouchi2c=0\n");
+		hakios_say("LAVENDER TOUCH: disabled by sweetouchi2c=0\n");
 		return;
 	}
 	if (PE_parse_boot_argn("touchscreen", &ts, sizeof(ts)) && !ts) {
-		printf("LAVENDER TOUCH: disabled by touchscreen=0\n");
+		hakios_say("LAVENDER TOUCH: disabled by touchscreen=0\n");
 		return;
 	}
 	touch_probe_done = 1;
@@ -806,7 +815,7 @@ lavender_touch_init(void)
 	north = ml_io_map_unmappable(LAVENDER_TLMM_BASE + LAVENDER_TLMM_NORTH,
 	    0x50000, VM_WIMG_IO);
 	if (south == 0 || north == 0) {
-		printf("LAVENDER TOUCH: TLMM map failed (south %p north %p)\n",
+		hakios_say("LAVENDER TOUCH: TLMM map failed (south %p north %p)\n",
 		    (void *)south, (void *)north);
 		return;
 	}
@@ -816,18 +825,18 @@ lavender_touch_init(void)
 	rst_io = tlmm_rd(north + TLMM_REG_SIZE * LAVENDER_RST + TLMM_IO);
 	irq_cfg = tlmm_rd(north + TLMM_REG_SIZE * LAVENDER_IRQ + TLMM_CTRL);
 	irq_io = tlmm_rd(north + TLMM_REG_SIZE * LAVENDER_IRQ + TLMM_IO);
-	printf("LAVENDER TOUCH: tlmm south %p north %p; rst cfg %08x io %08x; irq cfg %08x io %08x\n",
+	hakios_say("LAVENDER TOUCH: tlmm south %p north %p; rst cfg %08x io %08x; irq cfg %08x io %08x\n",
 	    (void *)south, (void *)north, rst_cfg, rst_io, irq_cfg, irq_io);
 
 	pin_setup(&touch_sda, south, LAVENDER_SDA);
 	pin_setup(&touch_scl, south, LAVENDER_SCL);
-	printf("LAVENDER TOUCH: sda%u ctl %08x scl%u ctl %08x; idle sda %d scl %d\n",
+	hakios_say("LAVENDER TOUCH: sda%u ctl %08x scl%u ctl %08x; idle sda %d scl %d\n",
 	    LAVENDER_SDA, touch_sda.idle, LAVENDER_SCL, touch_scl.idle,
 	    pin_read(&touch_sda), pin_read(&touch_scl));
 
 	pulsed = i2c_clear_bus();
 	if (pulsed) {
-		printf("LAVENDER TOUCH: bus was stuck low, %d clocks\n", pulsed);
+		hakios_say("LAVENDER TOUCH: bus was stuck low, %d clocks\n", pulsed);
 	}
 
 	if (PE_parse_boot_argn("sweetouchreset", &pulse, sizeof(pulse)) && pulse) {
@@ -838,14 +847,14 @@ lavender_touch_init(void)
 		delay(20000);
 		pin_out(&rst, 1);
 		delay(250000);
-		printf("LAVENDER TOUCH: reset pulse low 20 ms, high 250 ms\n");
+		hakios_say("LAVENDER TOUCH: reset pulse low 20 ms, high 250 ms\n");
 	}
 
 	/* Firmware may already be running and need no bootloader reset. */
 	if (i2c_ack(0x01)) {
 		acks++;
 		nvt_addr = 0x01;
-		printf("LAVENDER TOUCH: ack 0x01 (Novatek firmware)\n");
+		hakios_say("LAVENDER TOUCH: ack 0x01 (Novatek firmware)\n");
 	}
 
 	for (addr = 0x08; addr <= 0x77; addr++) {
@@ -853,27 +862,27 @@ lavender_touch_init(void)
 			continue;
 		}
 		acks++;
-		printf("LAVENDER TOUCH: ack 0x%02x\n", addr);
+		hakios_say("LAVENDER TOUCH: ack 0x%02x\n", addr);
 		if (addr == 0x62 && nvt_addr == 0) {
 			nvt_addr = 0x62;
 		}
 		if (addr == (int)DSX_ADDR) {
-			printf("LAVENDER TOUCH: Synaptics DSX at 0x20 detected (unsupported by Novatek poller)\n");
+			hakios_say("LAVENDER TOUCH: Synaptics DSX at 0x20 detected (unsupported by Novatek poller)\n");
 			continue;
 		}
 		if (addr != 0x62) {
-			printf("LAVENDER TOUCH: skip non-Novatek register access at 0x%02x\n", addr);
+			hakios_say("LAVENDER TOUCH: skip non-Novatek register access at 0x%02x\n", addr);
 			continue;
 		}
 		if (nvt_read((uint8_t)addr, 0x00, 0x00, id, sizeof(id)) == 0) {
-			printf("LAVENDER TOUCH: id 0x%02x %02x %02x %02x\n",
+			hakios_say("LAVENDER TOUCH: id 0x%02x %02x %02x %02x\n",
 			    addr, id[0], id[1], id[2]);
 		} else {
-			printf("LAVENDER TOUCH: id 0x%02x read failed\n", addr);
+			hakios_say("LAVENDER TOUCH: id 0x%02x read failed\n", addr);
 		}
 	}
 
-	printf("LAVENDER TOUCH: scan done, %d address(es) acknowledged; sda %d scl %d\n",
+	hakios_say("LAVENDER TOUCH: scan done, %d address(es) acknowledged; sda %d scl %d\n",
 	    acks, pin_read(&touch_sda), pin_read(&touch_scl));
 
 	if (nvt_addr == 0x62) {
@@ -888,10 +897,10 @@ lavender_touch_init(void)
 				}
 				delay(10000);
 			}
-			printf("LAVENDER TOUCH: nvt boot 0x69 -> addr 0x%02x (%d ms)\n",
+			hakios_say("LAVENDER TOUCH: nvt boot 0x69 -> addr 0x%02x (%d ms)\n",
 			    nvt_addr, i * 10);
 		} else {
-			printf("LAVENDER TOUCH: nvt boot cmd failed\n");
+			hakios_say("LAVENDER TOUCH: nvt boot cmd failed\n");
 		}
 	}
 
@@ -914,14 +923,14 @@ lavender_touch_init(void)
 		if (wait > 60u) {
 			wait = 60u;
 		}
-		printf("LAVENDER TOUCH: holding boot %u s\n", wait);
+		hakios_say("LAVENDER TOUCH: holding boot %u s\n", wait);
 		delay((int)(wait * 1000000u));
 	}
 
 	if (nvt_ok) {
 		lavender_touch_start_thread();
 	} else {
-		printf("LAVENDER TOUCH: no Novatek touch controller ready (acks=%d)\n", acks);
+		hakios_say("LAVENDER TOUCH: no Novatek touch controller ready (acks=%d)\n", acks);
 	}
 }
 

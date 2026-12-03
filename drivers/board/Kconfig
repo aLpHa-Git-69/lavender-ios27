@@ -184,6 +184,14 @@ config LAVENDER_TOUCH
 	  Novatek NT36672A touchscreen driver for Redmi Note 7 (lavender, TLMM 0x03000000 GPIO 2/3/66/67),
 	  ported from lavender-ios16 and feeding /dev/hakios-touch via hakios_touch_post().
 
+config LAVENDER_KEYS
+	bool "SDM660 (lavender) PM660/PM660L hardware buttons over SPMI arbiter v3"
+	default n
+	help
+	  Read-only SPMI arbiter v3 (0x0800f000) driver for Power (PM660 PON KPDPWR), Volume Down (RESIN),
+	  and Volume Up (PM660L GPIO7) on Redmi Note 7 (lavender), ported from lavender-ios16 and feeding
+	  /dev/hakios-touch via hakios_touch_post().
+
 endmenu
 
 menu "Parts of particular chips and phones"

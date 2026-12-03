@@ -1,0 +1,264 @@
+/*
+ * Redmi Note 7 (lavender, SDM660) PM660/PM660L hardware buttons driver.
+ *
+ * Ported from lavender-ios16 (bsd/dev/sweet_keys.c, patches 0060 + 0201) and
+ * wired into /dev/hakios-touch via hakios_touch_post().
+ *
+ * Hardware (SDM660 SPMI PMIC arbiter v3, DTB qcom,spmi@800f000):
+ *   core   0x0800f000 (size 0x1000, APID->PPID table at +0x800, 512 APIDs)
+ *   cnfg   0x0800a000 (owner table at +0x700 + 4*apid, EE 0 = apps)
+ *   obsrvr 0x09400000 (per-APID stride 0x8000, EE 0)
+ *
+ * Keys:
+ *   Power       : PM660 PON (PPID 0x008, reg 0x0810 bit 0 KPDPWR, active high)
+ *                 -> HAKIOS_BUTTON_LOCK
+ *   Volume Down : PM660 PON (PPID 0x008, reg 0x0810 bit 1 RESIN, active high)
+ *                 -> HAKIOS_BUTTON_VOLUME_DOWN
+ *   Volume Up   : PM660L GPIO7 (PPID 0x2c6, reg 0xc610 bit 0, active low)
+ *                 -> HAKIOS_BUTTON_VOLUME_UP
+ *
+ * PMIC access is strictly READ ONLY: the only MMIO write issues EXT_READL on
+ * an observer channel. No PMIC config, IRQ acknowledge, or reset writes exist.
+ *
+ * Runs automatically on board "lavender" unless disabled via sweetkeys=0 or
+ * buttons=0.
+ */
+#if defined(ARM64_BOARD_CONFIG_BCM2837)
+
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
+#include <libkern/libkern.h>
+#include <machine/machine_routines.h>
+#include <pexpert/pexpert.h>
+#include <sys/board/input.h>
+#include <sys/param.h>
+#include <sys/systm.h>
+
+#include "board.h"
+#include "kconfig.h"
+#include "kernel.h"
+#include "log.h"
+#include "time.h"
+
+#define KEYS_CORE_PA		0x0800f000u
+#define KEYS_OBS_PA		0x09400000u
+#define KEYS_CNFG_PA		0x0800a000u
+#define KEYS_APID_MAP		0x800u		/* arbiter v2/v3 */
+#define KEYS_CORE_SIZE		0x1000u		/* table ends at 0xffc */
+#define KEYS_OBS_STRIDE		0x8000u		/* per APID, EE 0 */
+#define KEYS_MAX_APIDS		512u
+#define KEYS_ARB_MIN		0x20000000u	/* v2 */
+#define KEYS_ARB_END		0x50000000u	/* v5+ uses another layout */
+
+#define KEYS_PON_PPID		0x008u		/* PM660 SID 0, peripheral 0x08 */
+#define KEYS_GPIO_PPID		0x2c6u		/* PM660L SID 2, peripheral 0xc6 (GPIO7) */
+#define KEYS_NAME		"PM660L GPIO7"
+
+#define KEYS_PON_RT		0x0810u
+#define KEYS_GPIO_RT		(((KEYS_GPIO_PPID & 0xffu) << 8) | 0x10u)
+#define KEYS_GPIO_SUBTYPE	(((KEYS_GPIO_PPID & 0xffu) << 8) | 0x05u)
+#define KEYS_GPIO_MODE		(((KEYS_GPIO_PPID & 0xffu) << 8) | 0x40u)
+#define KEYS_GPIO_EN		(((KEYS_GPIO_PPID & 0xffu) << 8) | 0x46u)
+#define KEYS_NO_APID		0xffffu
+
+static vm_offset_t keys_core, keys_cnfg;
+static vm_offset_t keys_pon_chan, keys_gpio_chan;
+static uint16_t keys_pon_apid = KEYS_NO_APID, keys_gpio_apid = KEYS_NO_APID;
+static uint32_t keys_version, keys_last_status;
+static bool keys_started;
+
+static uint32_t
+keys_rd(vm_offset_t base, uint32_t off)
+{
+	uint32_t v = *(volatile uint32_t *)(base + off);
+
+	__asm__ volatile("dmb oshld" ::: "memory");
+	return v;
+}
+
+/* An arbiter can map one PPID more than once; prefer the apps-owned (EE 0) entry. */
+static uint16_t
+keys_find_apid(uint16_t ppid, uint32_t count)
+{
+	uint16_t found = KEYS_NO_APID;
+
+	for (uint32_t i = 0; i < count; ++i) {
+		uint32_t map = keys_rd(keys_core, KEYS_APID_MAP + 4u * i);
+
+		if (map == 0 || ((map >> 8) & 0xfffu) != ppid) {
+			continue;
+		}
+		uint32_t owner = keys_rd(keys_cnfg, 0x700u + 4u * i) & 7u;
+
+		if (found == KEYS_NO_APID || owner == 0) {
+			found = (uint16_t)i;
+		}
+	}
+	return found;
+}
+
+static vm_offset_t
+keys_map_chan(uint16_t apid)
+{
+	if (apid == KEYS_NO_APID) {
+		return 0;
+	}
+	return ml_io_map(KEYS_OBS_PA + KEYS_OBS_STRIDE * apid, 0x1000);
+}
+
+static bool
+keys_read(vm_offset_t chan, uint16_t addr, uint8_t *out)
+{
+	if (chan == 0) {
+		return false;
+	}
+	uint32_t cmd = (1u << 27) | ((uint32_t)(addr & 0xffu) << 4);
+
+	__asm__ volatile("dmb oshst" ::: "memory");
+	*(volatile uint32_t *)chan = cmd;	/* EXT_READL, 1 byte */
+	__asm__ volatile("dsb osh" ::: "memory");
+	for (unsigned i = 0; i < 1000u; ++i) {
+		keys_last_status = keys_rd(chan, 0x08u);
+		if (keys_last_status & 1u) {
+			if (keys_last_status & 0x0eu) {
+				return false;
+			}
+			*out = (uint8_t)keys_rd(chan, 0x18u);
+			return true;
+		}
+		spin_us(1);
+	}
+	return false;
+}
+
+static void
+lavender_keys_thread(__unused void *arg, __unused wait_result_t result)
+{
+	static const uint32_t btn_id[3] = {
+		HAKIOS_BUTTON_LOCK,
+		HAKIOS_BUTTON_VOLUME_UP,
+		HAKIOS_BUTTON_VOLUME_DOWN,
+	};
+	static const char *const btn_name[3] = {
+		"power", "vol+", "vol-",
+	};
+	int state[3] = { 0, 0, 0 };
+	unsigned errors = 0;
+
+	thread_set_thread_name(current_thread(), "lavender-keys");
+
+	for (;;) {
+		uint8_t pon = 0, gpio = 0;
+		bool pok = keys_read(keys_pon_chan, KEYS_PON_RT, &pon);
+		bool gok = keys_read(keys_gpio_chan, KEYS_GPIO_RT, &gpio);
+		/* 0: power (KPDPWR), 1: vol+ (PM660L GPIO7, active low), 2: vol- (RESIN) */
+		int now[3] = { !!(pon & 1u), !(gpio & 1u), !!(pon & 2u) };
+
+		if (!pok || (keys_gpio_chan != 0 && !gok)) {
+			if ((errors++ % 250u) == 0) {
+				hakios_say("LAVENDER KEYS: read error pon-ok=%d gpio-ok=%d arb-status=%#x\n",
+				    pok ? 1 : 0, gok ? 1 : 0, keys_last_status);
+			}
+		} else {
+			errors = 0;
+		}
+
+		for (int k = 0; k < 3; ++k) {
+			if ((k == 1 ? gok : pok) && now[k] != state[k]) {
+				state[k] = now[k];
+				hakios_say("LAVENDER KEYS: %s %s (pon=%#x gpio-rt=%#x)\n",
+				    btn_name[k], state[k] ? "down" : "up", pon, gpio);
+				hakios_touch_post(state[k] ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP,
+				    btn_id[k], 0, 0);
+			}
+		}
+		sleep_ms(20);
+	}
+}
+
+void
+lavender_keys_init(void)
+{
+	const struct hakios_board *board = hakios_board();
+	int enabled = 1, btns = 1;
+	uint8_t pon = 0, gpio = 0, mode = 0, en = 0, subtype = 0;
+	bool pok, gok, mok, eok, sok;
+	unsigned dir;
+	thread_t thread;
+	kern_return_t kr;
+
+	if (board == NULL || strcmp(board->name, "lavender") != 0) {
+		return;
+	}
+	if (keys_started) {
+		return;
+	}
+	if (PE_parse_boot_argn("sweetkeys", &enabled, sizeof(enabled)) && !enabled) {
+		hakios_say("LAVENDER KEYS: disabled (sweetkeys=0)\n");
+		return;
+	}
+	if (PE_parse_boot_argn("buttons", &btns, sizeof(btns)) && !btns) {
+		hakios_say("LAVENDER KEYS: disabled (buttons=0)\n");
+		return;
+	}
+	keys_started = true;
+
+	keys_core = ml_io_map(KEYS_CORE_PA, KEYS_CORE_SIZE);
+	keys_cnfg = ml_io_map(KEYS_CNFG_PA, 0x1000);
+	if (keys_core == 0 || keys_cnfg == 0) {
+		hakios_say("LAVENDER KEYS: MMIO mapping failed\n");
+		return;
+	}
+
+	keys_version = keys_rd(keys_core, 0);
+	if (keys_version < KEYS_ARB_MIN || keys_version >= KEYS_ARB_END) {
+		hakios_say("LAVENDER KEYS: unsupported arbiter version=%#x\n", keys_version);
+		return;
+	}
+
+	keys_pon_apid = keys_find_apid(KEYS_PON_PPID, KEYS_MAX_APIDS);
+	keys_gpio_apid = keys_find_apid(KEYS_GPIO_PPID, KEYS_MAX_APIDS);
+	keys_pon_chan = keys_map_chan(keys_pon_apid);
+	keys_gpio_chan = keys_map_chan(keys_gpio_apid);
+
+	pok = keys_read(keys_pon_chan, KEYS_PON_RT, &pon);
+	gok = keys_read(keys_gpio_chan, KEYS_GPIO_RT, &gpio);
+	mok = keys_read(keys_gpio_chan, KEYS_GPIO_MODE, &mode);
+	eok = keys_read(keys_gpio_chan, KEYS_GPIO_EN, &en);
+	sok = keys_read(keys_gpio_chan, KEYS_GPIO_SUBTYPE, &subtype);
+
+	hakios_say("LAVENDER KEYS: arb=%#x apids=%u pon-apid=%u gpio-apid=%u (%s) "
+	    "pon=%#x/%d gpio=%#x/%d mode=%#x/%d en=%#x/%d subtype=%#x/%d\n",
+	    keys_version, KEYS_MAX_APIDS, keys_pon_apid, keys_gpio_apid, KEYS_NAME,
+	    pon, pok ? 1 : 0, gpio, gok ? 1 : 0, mode, mok ? 1 : 0,
+	    en, eok ? 1 : 0, subtype, sok ? 1 : 0);
+
+	/* GPIO configuration belongs to firmware. Diagnose, never repair it here. */
+	dir = (subtype >= 0x10u && subtype <= 0x13u) ? (mode & 3u) : ((mode >> 4) & 7u);
+	if (!eok || !mok || !sok || !(en & 0x80u) || (dir != 0u && dir != 2u)) {
+		hakios_say("LAVENDER KEYS: %s not confirmed enabled as input; volume-up withheld\n",
+		    KEYS_NAME);
+		keys_gpio_apid = KEYS_NO_APID;
+		keys_gpio_chan = 0;
+	}
+	if (!pok && !gok) {
+		hakios_say("LAVENDER KEYS: no readable keys; polling retained for recovery\n");
+	}
+
+	kr = kernel_thread_start(lavender_keys_thread, NULL, &thread);
+	if (kr == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	} else {
+		hakios_say("LAVENDER KEYS: kernel_thread_start failed %d\n", kr);
+	}
+}
+
+#else
+
+void
+lavender_keys_init(void)
+{
+}
+
+#endif /* ARM64_BOARD_CONFIG_BCM2837 */

@@ -35,6 +35,7 @@ extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void lavender_sdhci_init(void);          /* bsd/dev/board/lavender_sdhci.c */
 extern void lavender_touch_init(void);          /* bsd/dev/board/lavender_touch.c */
+extern void lavender_keys_init(void);           /* bsd/dev/board/lavender_keys.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -101,6 +102,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_QCOM_BUTTONS) {
 		hakios_buttons_init();  /* boot-arg buttons=1: the power and volume keys */
+	}
+	if (CONFIG_LAVENDER_KEYS) {
+		lavender_keys_init();   /* SDM660 PM660/PM660L Power, Vol+, Vol- keys */
 	}
 	if (CONFIG_QCOM_RTC) {
 		hakios_rtc_init();  /* the PMIC's clock, read once for process 1: hw.rtc_seconds (rtc=0: not read) */

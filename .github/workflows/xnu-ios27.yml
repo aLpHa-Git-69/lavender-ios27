@@ -157,7 +157,7 @@ jobs:
           head -n 20 out-kernel/disasm.txt
 
           echo "=== Lavender symbol check ==="
-          /usr/bin/xcrun --sdk iphoneos nm out-kernel/mach.development.bcm2837 | grep -E 'lavender_sdhci|lavender_touch|lavender_log|gic_vtimer' | tee out-kernel/symbols.txt
+          /usr/bin/xcrun --sdk iphoneos nm out-kernel/mach.development.bcm2837 | grep -E 'lavender_sdhci|lavender_touch|lavender_keys|lavender_log|gic_vtimer' | tee out-kernel/symbols.txt
 
           echo "=== ARMv8.0 LSE / PAN instruction audit ==="
           awk '/^[0-9a-f]+[[:space:]]/ { $1=""; sub(/[[:space:]]*;.*$/, ""); print $0 }' out-kernel/disasm.txt \
