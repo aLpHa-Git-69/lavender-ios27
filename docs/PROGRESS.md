@@ -73,4 +73,14 @@ This document tracks every milestone from repository creation through GitHub Act
     - `shim-boot-ios27-diag.img`: SHA-256 `ee3738d69790fb8d28f3ba8de317ea913feedf6d4fc9da06b87db637f501af1d`
     - `shim-boot-ios27-rw-diag.img`: SHA-256 `8605987d3a8d8adf9f3e8d48f5ed5ffef9fa8702f2ce9c0e3a7465b27fc09033`
     - `shim-boot-ios27.img`: SHA-256 `d14c53a647259332fcdbd9a97966401213c3df0be586f38fbb32e2376a91f3ab`
-- Metal / Adreno 512 GPU bring-up reference noted for Phase 2 userland/graphics work: https://github.com/aLpHa-Git-69/lavender-metal.git.
+- **3 GB `lavender` Physical RAM Fix, `N104AP` ADT, & ARMv8.1–8.4 Userland Emulation (`893b818`)**:
+  - Live `/proc/iomem` from 3 GB `lavender` showed physical DRAM ends at `0xfeac0000` (`a0400000-feabffff`); old `MEM_SIZE = 0x80000000` (`0xa0000000..0x120000000`) caused a silent bus hang once XNU allocated past `~1 GB`. Updated `tools/lavender/mkadt.py` `MEM_SIZE = 0x5e000000` (`1504 MiB`, `[0xa0000000..0xfe000000)`), eliminating the hang completely (verified 10+ min uptime).
+  - Updated `tools/lavender/mkadt.py` (`--product-adt`) to preserve all 78 `/product` properties + `haptics`/`camera` from decoded iOS 27.2 `DeviceTree.n104ap.im4p` and advertise `828×1792@2x` (`iPhone12,1`) display geometry (`disp0` + `/chosen/display-size` + `display-scale`).
+  - Boot #11 (`systrace=1`) captured `backboardd` `SIGILL` on `0x1eee1001` (`fmov h1, #1.0`, ARMv8.2 `FEAT_FP16`). Implemented complete pure-integer (`-mgeneral-regs-only`) userland emulation in `arch/arm64/kernel/a64emu.c` for `FEAT_FP16` (scalar + SIMD), `FEAT_RDM` (`SQRDMLAH`/`SQRDMLSH`), `FEAT_DotProd` (`SDOT`/`UDOT`), `FEAT_FCMA` (`FCMLA`/`FCADD` FP16), and `FEAT_FlagM` (`CFINV`/`RMIF`/`SETF8`/`SETF16`), verified `28,898 / 28,898` bit-exact against real ARMv8.2 hardware.
+- **FIRST LIVE iOS 27.2 LOCK SCREEN BOOT ON `lavender` (Boot #12, CI run [`47178977655`](https://github.com/aLpHa-Git-69/lavender-ios27/actions/runs/47178977655))**:
+  - Flashed `shim-boot-ios27-p4-diag-n104.img` to `boot` (`/dev/block/mmcblk0p60`).
+  - `backboardd` rendered the native Apple boot logo and transitioned cleanly to the full **iOS 27.2 Lock Screen** (`SpringBoard` + `PosterBoard` + status bar + home bar).
+- **Novatek NT36xxx Touchscreen Driver Port (`drivers/board/lavender_touch.c`)**:
+  - Ported SDM660 TLMM bit-bang I2C (`0x03000000`, SDA=GPIO2, SCL=GPIO3, RST=GPIO66, IRQ=GPIO67) Novatek NT36672A touchscreen driver from `lavender-ios16` (`santoni_touch.c`, including `0x01`/`0x62` endpoint selection skipping `0x30`, `0x69` firmware boot, push-pull SCL, IRQ-gated polling, and partial frame reads).
+  - Wired into `drivers/board/Kconfig` (`CONFIG_LAVENDER_TOUCH`), `arch/arm64/configs/kconfig/lavender.config`, `drivers/board/drivers.c`, and `kernel/patches/0001-build.patch`, normalizing `1080×2340` coordinates to `0..65535` `HAKIOS_TOUCH_DOWN` / `MOVE` / `UP` events for `/dev/hakios-touch`.
+- Metal / Adreno 512 GPU bring-up reference noted for Phase 3 GPU work: https://github.com/aLpHa-Git-69/lavender-metal.git.

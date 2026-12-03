@@ -177,6 +177,13 @@ config LAVENDER_SDHCI
 	  (or emmcroot=) as /dev/emmcroot0 and flushes the 4 MiB SANTONILOG1 console ring to SYSTEM
 	  sectors 0..8192 when sweetlog=1.
 
+config LAVENDER_TOUCH
+	bool "SDM660 (lavender) Novatek NT36xxx touchscreen over TLMM bit-bang I2C"
+	default n
+	help
+	  Novatek NT36672A touchscreen driver for Redmi Note 7 (lavender, TLMM 0x03000000 GPIO 2/3/66/67),
+	  ported from lavender-ios16 and feeding /dev/hakios-touch via hakios_touch_post().
+
 endmenu
 
 menu "Parts of particular chips and phones"
