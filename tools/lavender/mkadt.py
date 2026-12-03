@@ -104,6 +104,7 @@ def build_nvram_image(bank_size=0x2000):
 u32 = lambda *v: struct.pack('<%dI' % len(v), *v)
 u64 = lambda *v: struct.pack('<%dQ' % len(v), *v)
 cstr = lambda s: s.encode() + b'\0'
+padded = lambda s, n=32: s.encode().ljust(n, b'\0')[:n]
 
 
 def node(name, props=(), children=()):
@@ -153,6 +154,10 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
         ('effective-security-mode-ap', u32(1)),
         ('effective-security-mode-sep', u32(1)),
         ('security-domain', u32(1)),
+        ('secure-boot', u32(1)),
+        ('production-cert', u32(1)),
+        ('development-cert', u32(0)),
+        ('software-behavior', bytes(16)),
     ], [node('memory-map', [ph()]),
         node('manifest-properties', [ph()]),
         node('asmb', [ph(), ('lp-sip0', u64(0x6f)), ('lp-sip1', u32(1))])])
@@ -249,6 +254,7 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
     ])
 
     defaults = node('defaults', [ph(), ('no-effaceable-storage', u32(1))])
+    options = node('options', [ph()])
 
     buttons = node('buttons', [
         ph(),
@@ -262,7 +268,7 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
     product_props = d22ap_product(product_adt) if product_adt is not None else d22ap_product()
     if product_props:
         product_props = [(k, cstr('sRGB') if k == 'artwork-display-gamut' else v) for k, v in product_props]
-    product = [node('product', [ph()] + product_props)] if product_props else []
+    product = node('product', [ph()] + (product_props or []))
 
     return node('device-tree', [
         ph(),
@@ -270,10 +276,16 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
         ('model', cstr('iPhone12,1')),
         ('target-type', cstr('N104')),
         ('target-sub-type', cstr('N104AP')),
+        ('platform-name', cstr('t8030')),
+        ('serial-number', padded('LAVENDER0001')),
+        ('mlb-serial-number', padded('LAVENDERMLB00001')),
+        ('model-number', padded('MQAC2')),
+        ('region-info', padded('LL/A')),
+        ('regulatory-model-number', padded('A1865')),
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, sdhci] + product)
+    ], [chosen, defaults, options, product, cpus, arm_io, fbcon, buttons, sdhci])
 
 
 if __name__ == '__main__':

@@ -40,6 +40,12 @@ This document tracks every milestone from repository creation through GitHub Act
     - `shim-boot-ios27.img`: SHA-256 `7b10c7987acf1f304d5ee99a072a6523fae618e8c660c75fd5b5dae343bc4c5e`
 - Ready for Phase 1 hardware test on `lavender` (preserving iOS 16 `userdata`).
 
+### 6. On-Device Hardware Bring-Up Log (`lavender`)
+- **Test #1 (`shim-boot-ios27-diag.img`, `46900665846`)**:
+  - **Passed**: Bare-metal shim jump, MMU + GICv3 init (`virtual timer on PPI 19`), PSCI SMP 4-CPU bring-up (`processors 0..3` online), `Scheduler: init of clutch`, `zone_init`, `minicrypto` registration, `iBoot Stage 2 version: lavender-shim`, `vnguard` + `AMFI` + `Sandbox` MAC policies, `IOServicePH` (`0x30`).
+  - **Stopped at**: `IOPlatformExpert.cpp:1741` — `Assertion failed: gOptionsEntry != NULL`.
+  - **Fix (`v2`)**: Updated `tools/lavender/mkadt.py` to emit `/options`, always include `/product`, add `/chosen` boot-manifest properties (`secure-boot`, `production-cert`, `development-cert`, `software-behavior`), and add root device properties (`platform-name`, `serial-number`, `mlb-serial-number`, `model-number`, `region-info`, `regulatory-model-number`).
+
 ## Phase 2: iOS 27 Rootfs (`userdata`)
 - Workflow `.github/workflows/rootfs-ios27.yml` staged (`workflow_dispatch`). Execution deferred until Phase 1 confirms Darwin 27 kernel reaches userland mount / panic on `lavender`.
 - Metal / Adreno 512 GPU bring-up reference noted for Phase 2 userland/graphics work: https://github.com/aLpHa-Git-69/lavender-metal.git.
