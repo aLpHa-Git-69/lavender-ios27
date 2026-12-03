@@ -148,7 +148,7 @@ jobs:
           7z 2>&1 | head -n 4 || true
 
           IPSW_URL=$(curl -fsSL https://api.github.com/repos/blacktop/ipsw/releases/latest \
-            | jq -r '.assets[] | select(.name | test("linux_x86_64\\.tar\\.gz$")) | .browser_download_url' | head -n 1)
+            | jq -r '.assets[] | select(.name | test("^ipsw_.*_linux_x86_64\\.tar\\.gz$")) | .browser_download_url' | head -n 1)
           echo "Downloading ipsw from: $IPSW_URL"
           curl -fsSL -o /tmp/ipsw.tar.gz "$IPSW_URL"
           sudo tar -xzf /tmp/ipsw.tar.gz -C /usr/local/bin ipsw
