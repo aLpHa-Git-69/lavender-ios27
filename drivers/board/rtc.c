@@ -133,6 +133,15 @@ sysctl_rtc_seconds SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, rtc_seconds, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_rtc_seconds, "Q",
     "the PMIC's real-time clock: seconds it has counted (not the time of day)");
 
+void hakios_rtc_set(uint32_t seconds);
+void
+hakios_rtc_set(uint32_t seconds)
+{
+	read_at = mach_absolute_time();
+	count_at_boot = seconds;
+	have_count = true;
+}
+
 void
 hakios_rtc_init(void)
 {

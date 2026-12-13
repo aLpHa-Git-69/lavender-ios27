@@ -32,9 +32,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/input.h>
-#include <sys/errno.h>
 #include <sys/param.h>
-#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include "board.h"
@@ -467,9 +465,11 @@ lavender_spmi_boot_hook(void)
 	return false;
 }
 
+extern void hakios_rtc_set(uint32_t seconds);
+
 /*
  * PM660 RTC (PPID 0x060, RTC_RW @ 0x6000) + PM660 FG Gen3 / SMB2 Battery (read-only SPMI).
- * Publishes hw.rtc_seconds for init/clock_rtc() and kern.hakios.battery_* for SpringBoard.
+ * Feeds hw.rtc_seconds via hakios_rtc_set() and IOPMPowerSource + kern.hakios.battery_* via hakios_battery_report().
  */
 #define LAV_RTC_PPID        0x060u
 #define LAV_RTC_CTRL        0x46u
@@ -478,7 +478,6 @@ lavender_spmi_boot_hook(void)
 
 static bool lav_rtc_tried, lav_rtc_ok;
 static uint32_t lav_rtc_boot_sec;
-static uint64_t lav_rtc_boot_abs;
 
 static bool
 lavender_rtc_init_once(void)
@@ -510,8 +509,10 @@ lavender_rtc_init_once(void)
 		if (again >= b[0] || attempt == 2) {
 			lav_rtc_boot_sec = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
 			    ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
-			lav_rtc_boot_abs = mach_absolute_time();
 			lav_rtc_ok = (ctrl & LAV_RTC_ENABLE) != 0;
+			if (lav_rtc_ok) {
+				hakios_rtc_set(lav_rtc_boot_sec);
+			}
 			hakios_say("LAVENDER RTC: PM660 apid=%u type=%#x/%#x ctrl=%#x raw=%u s\n",
 			    apid, typ, sub, ctrl, lav_rtc_boot_sec);
 			return lav_rtc_ok;
@@ -530,58 +531,13 @@ lavender_rtc_boot_seconds(uint32_t *out)
 	return true;
 }
 
-#if !CONFIG_QCOM_RTC
-static int
-lavender_sysctl_rtc_seconds SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp, arg1, arg2)
-	uint64_t since = 0, value;
-
-	if (!lav_rtc_ok) {
-		return ENOENT;
-	}
-	absolutetime_to_nanoseconds(mach_absolute_time() - lav_rtc_boot_abs, &since);
-	value = (uint64_t)lav_rtc_boot_sec + since / NSEC_PER_SEC;
-	return SYSCTL_OUT(req, &value, sizeof(value));
-}
-
-SYSCTL_PROC(_hw, OID_AUTO, rtc_seconds, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-    lavender_sysctl_rtc_seconds, "Q", "PM660 real-time clock seconds counter");
-#endif
-
-#if !CONFIG_BATTERY_FROM_LOADER
-static int lav_bat_soc = -1, lav_bat_mv = -1, lav_bat_ma = 0, lav_bat_temp_c = 25;
-static int lav_bat_present = 1, lav_bat_usb = 0, lav_bat_charging = 0;
-static int lav_bat_soc_est = 0, lav_bat_action = -1;
-
-SYSCTL_NODE(_kern, OID_AUTO, hakios, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the values HakiOS' drivers keep");
-SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &lav_bat_soc, 0, "battery state of charge, 0..100 percent, or -1 if unknown");
-SYSCTL_INT(_kern_hakios, OID_AUTO, battery_voltage_mv, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &lav_bat_mv, 0, "battery voltage in millivolts, or -1 if unknown");
-SYSCTL_INT(_kern_hakios, OID_AUTO, battery_current_ma, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &lav_bat_ma, 0, "battery current in milliamps");
-SYSCTL_INT(_kern_hakios, OID_AUTO, battery_temperature_c, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &lav_bat_temp_c, 0, "battery temperature in Celsius");
-SYSCTL_INT(_kern_hakios, OID_AUTO, battery_present, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &lav_bat_present, 0, "1 if a battery is present");
-SYSCTL_INT(_kern_hakios, OID_AUTO, battery_charger_present, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &lav_bat_usb, 0, "1 if a USB charger is attached");
-SYSCTL_INT(_kern_hakios, OID_AUTO, battery_charging, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &lav_bat_charging, 0, "1 while charging");
-SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc_estimated, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &lav_bat_soc_est, 0, "1 if SOC was estimated from voltage");
-SYSCTL_INT(_kern_hakios, OID_AUTO, battery_charger_action, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &lav_bat_action, 0, "charger status register");
-#endif
-
 static void
 lavender_battery_poll(bool log_always)
 {
-#if !CONFIG_BATTERY_FROM_LOADER
 	static bool mapped;
 	static vm_offset_t ch_soc, ch_info, ch_chgr, ch_usbin;
 	static int last_soc = -2, last_usb = -1, last_chg = -1;
+	static int cur_soc = -1, cur_mv = 3900, cur_ma = 0, cur_tc = 25;
 
 	if (!lavender_spmi_ensure()) {
 		return;
@@ -595,8 +551,8 @@ lavender_battery_poll(bool log_always)
 	}
 	uint8_t raw_soc = 0, chg1 = 0, usbin_rt = 0;
 	uint8_t v_lo = 0, v_hi = 0, i_lo = 0, i_hi = 0, t_lo = 0, t_hi = 0;
-	int soc = lav_bat_soc, mv = lav_bat_mv, ma = lav_bat_ma, tc = lav_bat_temp_c;
-	int usb = lav_bat_usb, chg = lav_bat_charging;
+	int soc = cur_soc, mv = cur_mv, ma = cur_ma, tc = cur_tc;
+	int usb = 0, chg = 0, st = 0;
 
 	if (ch_soc != 0 && keys_read(ch_soc, 0x09u, &raw_soc)) {
 		soc = (int)(((uint32_t)raw_soc * 100u + 127u) / 255u);
@@ -626,17 +582,30 @@ lavender_battery_poll(bool log_always)
 		usb = (usbin_rt & 0x10u) != 0 ? 1 : 0;
 	}
 	if (ch_chgr != 0 && keys_read(ch_chgr, 0x06u, &chg1)) {
-		uint8_t st = chg1 & 0x07u;
-		chg = (st >= 1u && st <= 4u) ? 1 : 0;
-		lav_bat_action = (int)st;
+		st = (int)(chg1 & 0x07u);
+		chg = (st >= 1 && st <= 4) ? 1 : 0;
 	}
-	lav_bat_soc = soc;
-	lav_bat_mv = mv;
-	lav_bat_ma = ma;
-	lav_bat_temp_c = tc;
-	lav_bat_present = 1;
-	lav_bat_usb = usb;
-	lav_bat_charging = chg;
+	if (soc >= 0) {
+		struct hakios_battery_state bs;
+
+		cur_soc = soc;
+		cur_mv = mv;
+		cur_ma = ma;
+		cur_tc = tc;
+		memset(&bs, 0, sizeof(bs));
+		bs.size = sizeof(bs);
+		bs.percent_hundredths = soc * 100;
+		bs.voltage_uv = mv * 1000;
+		bs.current_ua = -ma * 1000; /* iOS convention: > 0 while charging */
+		bs.temperature_hundredths = tc * 100;
+		bs.present = 1;
+		bs.external = usb;
+		/* POWER_SUPPLY_STATUS_*: 1 charging, 2 discharging, 3 not charging, 4 full */
+		bs.status = !usb ? 2 : chg ? 1 : (soc >= 100 || st == 5) ? 4 : 3;
+		bs.design_uah = 4000000; /* Redmi Note 7 4000 mAh cell */
+		bs.full_uah = 4000000;
+		hakios_battery_report(&bs);
+	}
 	if (log_always || soc != last_soc || usb != last_usb || chg != last_chg) {
 		last_soc = soc;
 		last_usb = usb;
@@ -644,9 +613,6 @@ lavender_battery_poll(bool log_always)
 		hakios_say("LAVENDER BAT: soc=%d%% vbat=%dmV ibat=%dmA temp=%dC usb=%d chg=%d (raw soc=%#x chg1=%#x usbin=%#x)\n",
 		    soc, mv, ma, tc, usb, chg, raw_soc, chg1, usbin_rt);
 	}
-#else
-	(void)log_always;
-#endif
 }
 
 #else
