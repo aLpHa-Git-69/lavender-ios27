@@ -53,8 +53,8 @@ enum {
 	kLavSurfaceSync = 7,
 };
 
-#define LAV_BUFFERS     256
-#define LAV_BUFFER_MAX  (16ull << 20)
+#define LAV_BUFFERS     1024
+#define LAV_BUFFER_MAX  (32ull << 20)
 #define LAV_SUBMIT_MAX  32768           /* bytes of PM4 words in one stream (8192 dwords) */
 
 struct lav_info {
@@ -102,7 +102,10 @@ static uint32_t gPoolPages;
 static void
 lavPoolInit(void)
 {
-	static const uint64_t sizes[] = { 64ull << 20, 32ull << 20, 16ull << 20, 8ull << 20, 4ull << 20 };
+	static const uint64_t sizes[] = {
+		192ull << 20, 160ull << 20, 128ull << 20, 96ull << 20,
+		64ull << 20, 32ull << 20, 16ull << 20, 8ull << 20, 4ull << 20
+	};
 
 	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]) && gPool == NULL; i++) {
 		printf("LavenderGPU: pool of %llu MB: trying\n", sizes[i] >> 20);
@@ -385,7 +388,7 @@ LavenderGPUUserClient::bufferNew(struct lav_buf_new * request)
 			}
 		}
 	}
-	if (memory == NULL) {
+	if (memory == NULL && (gPool == NULL || size <= (1ull << 20))) {
 		npages = 0;
 		/* below 4 GB and in one piece: the GPU's page table is the identity of the first four gigabytes */
 		memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,

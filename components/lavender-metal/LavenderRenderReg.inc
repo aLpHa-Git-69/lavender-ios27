@@ -17,6 +17,7 @@ registerRenderClasses(Class device)
 		ADD(gTextureClass, "label", texLabel, "@@:");
 		ADD(gTextureClass, "setLabel:", texSetLabel, "v@:@");
 		ADD(gTextureClass, "setResponsibleProcess:", encNoopU32, "v@:i");
+		ADD(gTextureClass, "heap", texNil, "@@:");
 		ADD(gTextureClass, "iosurface", texIOSurface, "^{__IOSurface=}@:");
 		ADD(gTextureClass, "iosurfacePlane", texZero, "Q@:");
 		ADD(gTextureClass, "width", texWidth, "Q@:");

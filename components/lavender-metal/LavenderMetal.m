@@ -162,8 +162,8 @@ lavBufFreeDirect(struct lbuf * b)
  * slab or more still gets a buffer of its own. Everything a slab hands out is zeroed, as a service buffer is.
  */
 #define POOL_PAGE       4096u
-#define POOL_MAX_SLABS  48
-#define POOL_SLAB_BYTES (8u << 20)
+#define POOL_MAX_SLABS  64
+#define POOL_SLAB_BYTES (4u << 20)
 
 struct slab {
 	struct lbuf big;
@@ -1975,11 +1975,12 @@ makePipeline(id function, NSError ** err)
 	pthread_mutex_lock(&gGPULock);
 	if (!lavBufNew((codelen + 4095) & ~(size_t)4095, &ps->code)) {
 		pthread_mutex_unlock(&gGPULock);
+		lavlog("pipeline of %s: stubbed no-op (no GPU memory for %zu B code)", [fs->name UTF8String], codelen);
 		lavcc_kernel_free(&ps->k);
-		ps->function = nil;
-		lavError(err, @"MTLLibraryErrorDomain", "no memory for the code");
-		[o release];
-		return nil;
+		memset(&ps->k, 0, sizeof(ps->k));
+		memset(&ps->code, 0, sizeof(ps->code));
+		ps->function = [function retain];
+		return o;
 	}
 	pthread_mutex_unlock(&gGPULock);
 	memset(ps->code.cpu, 0, ps->code.len);
@@ -2858,6 +2859,7 @@ registerObjectClasses(Class device)
 		ADD(gBufferClass, "gpuAddress", bufferGPUAddress, "Q@:");
 		ADD(gBufferClass, "didModifyRange:", bufferDidModify, "v@:{_NSRange=QQ}");
 		ADD(gBufferClass, "setPurgeableState:", bufferPurgeable, "Q@:Q");
+		ADD(gBufferClass, "setResponsibleProcess:", encNoopU32, "v@:i");
 		ADD(gBufferClass, "newTextureWithDescriptor:offset:bytesPerRow:", bufferNewTexture, "@@:@QQ");
 		ADD(gBufferClass, "newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:", bufferNewLinearTexture, "@@:@QQQ");
 		objc_registerClassPair(gBufferClass);

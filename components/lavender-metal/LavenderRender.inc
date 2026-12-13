@@ -135,14 +135,22 @@ deviceNewTexture(__unused id self, __unused SEL _cmd, id desc)
 	if (type == 0 && h == 0) {
 		h = 1;
 	}
+	if (type == 7 && depth == 1) {
+		type = 2;
+	}
 	if (!lavOpen() || w == 0 || h == 0 || w > 4096 || h > 4096) {
 		lavlog("newTexture %llux%llu refused", (unsigned long long)w, (unsigned long long)h);
 		return nil;
 	}
 	if (lavFmtFromMetal((uint32_t)fmt, &bpp) == 0xffu || (type != 2 && type != 0) || depth > 1 || samples > 1 || layers > 1) {
-		lavlog("newTexture: pixel format %llu, type %llu, %llu mips, %llu samples, %llu layers: not served",
-		    (unsigned long long)fmt, (unsigned long long)type, (unsigned long long)mips, (unsigned long long)samples,
-		    (unsigned long long)layers);
+		static uint32_t rejectLog;
+		if (rejectLog < 8) {
+			lavlog("newTexture %llux%llux%llu: pixel format %llu, type %llu, %llu mips, %llu samples, %llu layers: not served",
+			    (unsigned long long)w, (unsigned long long)h, (unsigned long long)depth,
+			    (unsigned long long)fmt, (unsigned long long)type, (unsigned long long)mips, (unsigned long long)samples,
+			    (unsigned long long)layers);
+			rejectLog++;
+		}
 		return nil;
 	}
 	pitch = ((size_t)w * bpp + 63) & ~(size_t)63;
@@ -657,6 +665,7 @@ static IOSurfaceRef texIOSurface(id self, __unused SEL _cmd) { return STATE(self
 static uint64_t texWidth(id self, __unused SEL _cmd) { return STATE(self, struct texstate)->width; }
 static uint64_t texHeight(id self, __unused SEL _cmd) { return STATE(self, struct texstate)->height; }
 static uint64_t texZero(__unused id self, __unused SEL _cmd) { return 0; }
+static id texNil(__unused id self, __unused SEL _cmd) { return nil; }
 static uint64_t texOne(__unused id self, __unused SEL _cmd) { return 1; }
 static uint64_t texMips(id self, __unused SEL _cmd) { return STATE(self, struct texstate)->mips; }
 static uint64_t texType(id self, __unused SEL _cmd) { return STATE(self, struct texstate)->texType; }

@@ -596,6 +596,7 @@ public:
 	uint32_t        fDiffLeft, fDiffTop, fDiffRight, fDiffBottom;
 	/* the screen recording, if one was asked for */
 	bool            fOver;                  /* fb_yuv: the layer drawn now goes over what is there, by its alpha */
+	bool            fFilter;                /* bilinear scaling (default off on lavender unless fb_filter=1) */
 	uint32_t *      fColumn;                /* drawLayer(): source column for every panel column */
 	uint16_t *      fColumnWeight;          /* ... with fb_filter: how much of the column after it, of 256 */
 	uint32_t *      fBlendRow;              /* ... and a row of the picture blended from two (fBlendRowSize pixels) */
@@ -869,6 +870,13 @@ IOMobileFramebuffer::start(IOService * provider)
 					IOLog("MiniIOMobileFramebuffer: Write-Combine (Normal-NC) panel mapping active (pa %#llx, %u KB)\n",
 					    (unsigned long long) fbpa, (unsigned) (fbsz >> 10));
 				}
+			}
+		}
+		fFilter = gFilter != 0;
+		if (b != NULL && strcmp(b->name, "lavender") == 0) {
+			uint32_t filt = 0;
+			if (!PE_parse_boot_argn("fb_filter", &filt, sizeof(filt))) {
+				fFilter = false;
 			}
 		}
 	}
@@ -1550,7 +1558,7 @@ struct RowJob {
 	uint32_t        stride;
 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
 	int32_t         cy0, cy1;               /* the rows of [py0, py1) that are on the panel (as cx0, cx1 its columns) */
-	bool            filter, unscaled, over;
+	bool            filter, unscaled, over, flushSrc;
 	uint64_t        target;                 /* the panel's readout it is for (scanWaitRows()) */
 };
 
@@ -1563,6 +1571,25 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	int32_t px0 = job->px0, py0 = job->py0, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
 	bool timely = scanWaitRows(y0 > 0 ? y0 : 0, y1, job->target);
+
+	if (job->flushSrc && y1 > y0 && py1 > py0) {
+		int32_t cy_start = y0 < 0 ? 0 : y0;
+		int32_t cy_end = (uint32_t) y1 > fPanelHeight ? (int32_t) fPanelHeight : y1;
+		if (cy_end > cy_start) {
+			int64_t sy0 = sy + (int64_t) (cy_start - py0) * sh / (py1 - py0);
+			int64_t sy1 = sy + (int64_t) (cy_end - 1 - py0) * sh / (py1 - py0) + 2;
+			if (sy0 < sy) {
+				sy0 = sy;
+			}
+			if (sy1 > sy + sh) {
+				sy1 = sy + sh;
+			}
+			if (sy1 > sy0) {
+				flush_dcache64((addr64_t) (uintptr_t) (pixels + (size_t) sy0 * stride),
+				    (unsigned) ((size_t) (sy1 - sy0) * stride), 0);
+			}
+		}
+	}
 
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
@@ -1638,8 +1665,22 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				to[x] = over(from[fColumn[x]], to[x]);
 			}
 		} else {
-			for (int32_t x = cx0; x < cx1; x++) {
-				to[x] = from[fColumn[x]];
+			const uint32_t * __restrict column = fColumn + cx0;
+			uint32_t * __restrict dstRow = to + cx0;
+			uint32_t n = (uint32_t) (cx1 - cx0);
+			if (fBackBuffer == NULL) {
+				uint32_t chunk[256];
+				for (uint32_t off = 0; off < n; off += 256) {
+					uint32_t take = n - off < 256 ? n - off : 256;
+					for (uint32_t i = 0; i < take; i++) {
+						chunk[i] = from[column[off + i]];
+					}
+					memcpy(dstRow + off, chunk, (size_t) take * 4);
+				}
+			} else {
+				for (uint32_t i = 0; i < n; i++) {
+					dstRow[i] = from[column[i]];
+				}
 			}
 		}
 	}
@@ -1999,7 +2040,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
 	int32_t px0, py0, px1, py1, cx0, cx1, cy0, cy1;
-	bool filter = gFilter != 0;
+	bool filter = fFilter;
 	RowJob job;
 
 	if (sw <= 0 || sh <= 0) {
@@ -2071,9 +2112,6 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 			fColumn[x] = (uint32_t) (sx + (int64_t) (x - px0) * sw / (px1 - px0));
 		}
 	}
-	if (s->scanoutPhys != 0 && s->info.allocSize != 0) {
-		flush_dcache64((addr64_t) (uintptr_t) s->pixels(), s->info.allocSize, 0);
-	}
 	job.pixels = s->pixels();
 	job.stride = s->info.bytesPerRow;
 	job.sx = sx;
@@ -2092,6 +2130,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
 	job.target = fComposing ? 0 : fScanTarget;      /* (into RAM: no readout to keep pace with until the copy) */
 	job.over = fOver;
+	job.flushSrc = s->scanoutPhys != 0 && s->info.allocSize != 0;
 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
 		drawRows(&job, cy0, cy1, fBlendRow);
 		return;
