@@ -59,7 +59,7 @@ export PATH="$MESA_WORK/venv/bin:$PATH"
 
 PATCHES=(air-frontend.patch air-ir3.patch freedreno-darwin.patch darwin-sdk.patch
 	ir3-round-default.patch ir3-shift-split.patch ir3-ssbo-subdword.patch)
-STAMP=$(cd "$MESA_PATCHES" && cat "${PATCHES[@]}" | hash256 | cut -d' ' -f1)
+STAMP=$(cd "$MESA_PATCHES" && cat "${PATCHES[@]}" air/* | hash256 | cut -d' ' -f1)
 ARCHIVES=(
 	src/compiler/air/libair.a
 	src/freedreno/ir3/libfreedreno_ir3.a

@@ -3485,8 +3485,10 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          return true;
       }
       uint64_t n = 0;
-      if (!md_int(node, rt_in + 1, &n))
-         return air_error(c, "interface: an air.render_target input without a target");
+      if (!md_int(node, rt_in + 1, &n)) {
+         /* AIR 2.8 / RenderBox may place the target under air.location_index or omit target 0. */
+         md_key_int(node, "air.location_index", &n);
+      }
       if (n >= MAX_DRAW_BUFFERS)
          return air_error(c, "interface: air.render_target input %u", (unsigned)n);
       /* Only a float target. The lowering hands back floats converted from the
@@ -3622,6 +3624,14 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       c->params[param] = air_val_ssa(c, nir_undef(&c->b, air_nir_components(t),
                                                   air_nir_bit_size(c, t)));
       return true;
+   }
+
+   /* AIR 2.8 / RenderBox predicated or function-constant-only inputs without another binding key. */
+   if (md_key(node, "air.function_constant") >= 0) {
+      struct air_constant z = { .base = { .kind = AIR_VALUE_CONSTANT, .type = t },
+                                .ckind = AIR_CONST_NULL };
+      c->params[param] = air_constant_val(c, &z);
+      return c->params[param] != NULL;
    }
 
    for (unsigned i = 0; i < node->num_ops; i++) {

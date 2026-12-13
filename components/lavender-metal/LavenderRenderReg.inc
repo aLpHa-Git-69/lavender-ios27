@@ -17,6 +17,7 @@ registerRenderClasses(Class device)
 		ADD(gTextureClass, "label", texLabel, "@@:");
 		ADD(gTextureClass, "setLabel:", texSetLabel, "v@:@");
 		ADD(gTextureClass, "setResponsibleProcess:", encNoopU32, "v@:i");
+		ADD(gTextureClass, "setPurgeableState:", bufferPurgeable, "Q@:Q");
 		ADD(gTextureClass, "heap", texNil, "@@:");
 		ADD(gTextureClass, "iosurface", texIOSurface, "^{__IOSurface=}@:");
 		ADD(gTextureClass, "iosurfacePlane", texZero, "Q@:");
@@ -104,6 +105,7 @@ registerRenderClasses(Class device)
 		ADD(gRenderClass, "setTriangleFillMode:", rencIgnore, "v@:Q");
 		ADD(gRenderClass, "setDepthClipMode:", rencIgnore, "v@:Q");
 		ADD(gRenderClass, "setDepthStencilState:", rencSetDepthStencil, "v@:@");
+		ADD(gRenderClass, "setStencilReferenceValue:", encNoopU32, "v@:I");
 		ADD(gRenderClass, "drawPrimitives:vertexStart:vertexCount:", rencDraw, "v@:QQQ");
 		ADD(gRenderClass, "drawPrimitives:vertexStart:vertexCount:instanceCount:", rencDrawInstanced, "v@:QQQQ");
 		ADD(gRenderClass, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", rencDrawBase, "v@:QQQQQ");
