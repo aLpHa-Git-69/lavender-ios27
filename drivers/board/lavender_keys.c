@@ -42,6 +42,7 @@
 #include "time.h"
 
 #define KEYS_CORE_PA		0x0800f000u
+#define KEYS_CHNLS_PA		0x08400000u
 #define KEYS_OBS_PA		0x09400000u
 #define KEYS_CNFG_PA		0x0800a000u
 #define KEYS_APID_MAP		0x800u		/* arbiter v2/v3 */
@@ -254,11 +255,156 @@ lavender_keys_init(void)
 	}
 }
 
+/*
+ * PM660L WLED4 hardware backlight over SPMI arbiter v3 (PPID 0x3d8 ctrl, 0x3d9 sink),
+ * ported from lavender-ios16 patch 0336.
+ */
+static vm_offset_t wled_ctrl_rd, wled_ctrl_wr;
+static vm_offset_t wled_sink_rd, wled_sink_wr;
+static uint8_t wled_sink_mask = 0x0fu;
+static bool wled_inited, wled_ok;
+
+bool lavender_wled_init(void);
+bool lavender_wled_set_brightness(uint32_t level);
+bool lavender_wled_set_on(bool on);
+
+static vm_offset_t
+keys_map_wr_chan(uint16_t apid)
+{
+	if (apid == KEYS_NO_APID) {
+		return 0;
+	}
+	return ml_io_map(KEYS_CHNLS_PA + KEYS_OBS_STRIDE * apid, 0x1000);
+}
+
+static bool
+keys_write(vm_offset_t chan, uint16_t addr, uint8_t val)
+{
+	if (chan == 0) {
+		return false;
+	}
+	uint32_t cmd = (0u << 27) | ((uint32_t)(addr & 0xffu) << 4); /* EXT_WRITEL, 1 byte */
+	*(volatile uint32_t *)(chan + 0x10u) = (uint32_t)val;        /* PMIC_ARB_WDATA0 */
+	__asm__ volatile("dmb oshst" ::: "memory");
+	*(volatile uint32_t *)chan = cmd;
+	__asm__ volatile("dsb osh" ::: "memory");
+	for (unsigned i = 0; i < 1000u; ++i) {
+		uint32_t st = keys_rd(chan, 0x08u);
+		if (st & 1u) {
+			return (st & 0x0eu) == 0;
+		}
+		spin_us(1);
+	}
+	return false;
+}
+
+static bool
+lavender_spmi_ensure(void)
+{
+	if (keys_core == 0) {
+		keys_core = ml_io_map(KEYS_CORE_PA, KEYS_CORE_SIZE);
+		keys_cnfg = ml_io_map(KEYS_CNFG_PA, 0x1000);
+	}
+	if (keys_core == 0 || keys_cnfg == 0) {
+		return false;
+	}
+	uint32_t version = keys_rd(keys_core, 0);
+	return version >= KEYS_ARB_MIN && version < KEYS_ARB_END;
+}
+
+bool
+lavender_wled_init(void)
+{
+	const struct hakios_board *board = hakios_board();
+
+	if (board == NULL || strcmp(board->name, "lavender") != 0) {
+		return false;
+	}
+	if (wled_inited) {
+		return wled_ok;
+	}
+	wled_inited = true;
+	if (!lavender_spmi_ensure()) {
+		return false;
+	}
+	uint16_t capid = keys_find_apid(0x3d8u, KEYS_MAX_APIDS);
+	uint16_t sapid = keys_find_apid(0x3d9u, KEYS_MAX_APIDS);
+	if (capid == KEYS_NO_APID || sapid == KEYS_NO_APID) {
+		hakios_say("LAVENDER WLED: APID not found (ctrl=%#x sink=%#x)\n", capid, sapid);
+		return false;
+	}
+	wled_ctrl_rd = keys_map_chan(capid);
+	wled_ctrl_wr = keys_map_wr_chan(capid);
+	wled_sink_rd = keys_map_chan(sapid);
+	wled_sink_wr = keys_map_wr_chan(sapid);
+	if (!wled_ctrl_rd || !wled_ctrl_wr || !wled_sink_rd || !wled_sink_wr) {
+		return false;
+	}
+	uint8_t en = 0, sink = 0;
+	(void)keys_read(wled_ctrl_rd, 0x46u, &en);
+	if (keys_read(wled_sink_rd, 0x46u, &sink) && (sink >> 4) != 0) {
+		wled_sink_mask = (uint8_t)(sink >> 4);
+	}
+	hakios_say("LAVENDER WLED: PM660L ctrl apid=%u (en=%#x) sink apid=%u (curr=%#x mask=%#x)\n",
+	    capid, en, sapid, sink, wled_sink_mask);
+	wled_ok = true;
+	return true;
+}
+
+bool
+lavender_wled_set_brightness(uint32_t level)
+{
+	if (!wled_ok && !lavender_wled_init()) {
+		return false;
+	}
+	if (level > 4095u) {
+		level = 4095u;
+	}
+	if (level > 0u && level < 16u) {
+		level = 16u;
+	}
+	bool ok = true;
+	for (uint32_t s = 0; s < 4u; s++) {
+		if (!(wled_sink_mask & (1u << s))) {
+			continue;
+		}
+		uint16_t base = (uint16_t)(0x50u + s * 0x10u);
+		ok = keys_write(wled_sink_wr, (uint16_t)(base + 7u), (uint8_t)(level & 0xffu)) && ok;
+		ok = keys_write(wled_sink_wr, (uint16_t)(base + 8u), (uint8_t)((level >> 8) & 0x0fu)) && ok;
+	}
+	ok = keys_write(wled_sink_wr, 0x47u, wled_sink_mask) && ok;
+	spin_us(100);
+	ok = keys_write(wled_sink_wr, 0x47u, 0x00u) && ok;
+	return ok;
+}
+
+bool
+lavender_wled_set_on(bool on)
+{
+	if (!wled_ok && !lavender_wled_init()) {
+		return false;
+	}
+	uint8_t en = 0;
+	if (!keys_read(wled_ctrl_rd, 0x46u, &en)) {
+		return false;
+	}
+	en = on ? (uint8_t)(en | 0x80u) : (uint8_t)(en & ~0x80u);
+	return keys_write(wled_ctrl_wr, 0x46u, en);
+}
+
 #else
 
 void
 lavender_keys_init(void)
 {
 }
+
+bool lavender_wled_init(void);
+bool lavender_wled_set_brightness(uint32_t level);
+bool lavender_wled_set_on(bool on);
+
+bool lavender_wled_init(void) { return false; }
+bool lavender_wled_set_brightness(__unused uint32_t level) { return false; }
+bool lavender_wled_set_on(__unused bool on) { return false; }
 
 #endif /* ARM64_BOARD_CONFIG_BCM2837 */

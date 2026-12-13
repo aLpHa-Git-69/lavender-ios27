@@ -84,7 +84,20 @@ This document tracks every milestone from repository creation through GitHub Act
   - Ported SDM660 TLMM bit-bang I2C (`0x03000000`, SDA=GPIO2, SCL=GPIO3, RST=GPIO66, IRQ=GPIO67) Novatek NT36672A touchscreen driver from `lavender-ios16` (`santoni_touch.c`, including `0x01`/`0x62` endpoint selection skipping `0x30`, `0x69` firmware boot, push-pull SCL, IRQ-gated polling, and partial frame reads).
   - Wired into `drivers/board/Kconfig` (`CONFIG_LAVENDER_TOUCH`), `arch/arm64/configs/kconfig/lavender.config`, `drivers/board/drivers.c`, and `kernel/patches/0001-build.patch`, normalizing `1080×2340` coordinates to `0..65535` `HAKIOS_TOUCH_DOWN` / `MOVE` / `UP` events for `/dev/hakios-touch`.
   - **Verified live on hardware (Boot #13)**: `SANTONILOG1` confirmed `backboardd` received live `DOWN`/`MOVE`/`UP` samples (`sample type 1/2/3 finger 0 at 33344 65535 -> 34984 55644`) before the display entered sleep (`touch detection mode 0`). Switched `lavender_touch.c` logging to `hakios_say()` so probe/timing stats also record in `SANTONILOG1`.
-- **PM660/PM660L Hardware Buttons Driver Port (`drivers/board/lavender_keys.c`)**:
+- **PM660/PM660L Hardware Buttons Driver Port (`drivers/board/lavender_keys.c`, `46b68a2`)**:
   - Ported SDM660 read-only SPMI PMIC arbiter v3 (`0x0800f000`) button driver from `lavender-ios16` (`sweet_keys.c`, patches `0060` + `0201`): Power (`PM660 PON KPDPWR` → `HAKIOS_BUTTON_LOCK`), Volume Down (`RESIN` → `HAKIOS_BUTTON_VOLUME_DOWN`), and Volume Up (`PM660L GPIO7` → `HAKIOS_BUTTON_VOLUME_UP`).
-  - Wired into `drivers/board/Kconfig` (`CONFIG_LAVENDER_KEYS`), `arch/arm64/configs/kconfig/lavender.config`, `drivers/board/drivers.c`, and `kernel/patches/0001-build.patch` to wake/lock the display and control volume.
-- Metal / Adreno 512 GPU bring-up reference noted for Phase 3 GPU work: https://github.com/aLpHa-Git-69/lavender-metal.git.
+  - **Verified live on hardware**: booted with working touch + hardware buttons.
+
+## Phase 3: Max Performance (2.21 GHz CPU, 192 MHz eMMC, 588 MHz Adreno 512 Metal, Blur & Wallpaper)
+- **4× Cortex-A73 Gold Max Clock (`2.21 GHz`, `drivers/board/lavender_cpufreq.c`)**:
+  - Ported SDM660 Gold `OSM` (`0x179c2000`) + `CPRh` (`0x179c4000`) open-loop frequency/voltage scaling (`0331`/`0332`/`0333`) defaulting to `2208 MHz` @ 1068 mV (auto-capping to `1747 MHz` if TZ rejects `SCM_IO_WRITE`, with fallback to `1113.6 MHz` Gold PLL).
+  - Note on 8 cores: SDM660's 4× Cortex-A53 Silver cores lack ARMv8 16 KiB translation granule support in silicon (`ID_AA64MMFR0_EL1.TGran16 == 0`), so XNU 12377 (16 KiB pages) can only run on the 4× Cortex-A73 Gold cluster.
+- **eMMC HS200 (`192 MHz`) & PM660L WLED4 Backlight**:
+  - Enabled HS200 `192 MHz` default (`sweetemmc_mode=3`) with 16-phase CMD21 tuning and 3-round FNV-1a verification in `drivers/board/lavender_sdhci.c`.
+  - Ported PM660L WLED4 hardware backlight (`0336`) into `drivers/board/lavender_keys.c` and wired `BL_WLED` backend in `drivers/board/backlight.c`.
+- **Adreno 512 GPU (`588 MHz`) + `LavenderMetal.bundle` (`arm64e`)**:
+  - Ported `drivers/board/lavender_gpu.c` (`lavgpu=30`, `lavgpuclk=588`, `lavvbif=1`) with `LAVFW1` raw eMMC `cache` partition firmware fallback (plus `tools/lavender/pack_gpufw.py`) so the phone's own `/vendor/firmware` blobs load cleanly without committing proprietary firmware or needing writable Linux APFS.
+  - Ported `drivers/iokit/LavenderGPU.cpp` (`64 MB` contiguous pool, `IOAcceleratorES` binding to `LavenderMetal`/`LavenderMetalDevice`) and updated `drivers/iokit/MiniIOMobileFramebuffer.cpp` to allocate contiguous `<4 GB` scanout surfaces on `lavender` with dcache sync.
+  - Imported `components/lavender-metal/` (`Adreno 512` A5xx PM4 + Mesa 25.0.7 AIR→NIR→`ir3` compiler) with iOS 27 `Metal.framework` SPI methods (`targetDeviceInfo`, `targetDeviceArchitecture`, `supportsVertexAmplificationCount:`, `supportsExtendedXR`, `newCommandQueueWithDescriptor:`, `commitWithDeadline:`, `setThreadgroupPackingDisabled:`), built as `arm64e` via `darwin/userland/lavender-metal.sh`, and wired `METAL=1` + `LavenderMetal.bundle` into `root26-darwin.sh`, `mkimage26.py`, and `rootfs-ios27.yml`.
+- **Wallpaper & Liquid Glass → Normal Blur**:
+  - Disabled iOS 27 Liquid Glass ("Solarium") via FeatureFlags (`UIKit`, `SwiftUI`, `SpringBoard`, `CoreUI`, `ControlCenter`: `Solarium = False`) and enabled `EnhancedBackgroundContrastEnabled` + `ReduceTransparencyEnabled` in `com.apple.Accessibility.plist`, while keeping `CollectionsPoster` + `libhakios-wallpaper.dylib` pre-rasterized Stripe wallpaper.

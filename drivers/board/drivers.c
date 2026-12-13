@@ -36,6 +36,8 @@ extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void lavender_sdhci_init(void);          /* bsd/dev/board/lavender_sdhci.c */
 extern void lavender_touch_init(void);          /* bsd/dev/board/lavender_touch.c */
 extern void lavender_keys_init(void);           /* bsd/dev/board/lavender_keys.c */
+extern void lavender_cpufreq_init(void);        /* bsd/dev/board/lavender_cpufreq.c */
+extern void lavender_gpu_init(void);            /* bsd/dev/board/lavender_gpu.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -91,6 +93,9 @@ hakios_drivers_init(void)
 	if (CONFIG_QCOM_CPUFREQ) {
 		hakios_cpufreq_init();  /* boot-arg cpufreq=1: full speed; with it the memory's vote (ddr=) and cpuload=, membench= */
 	}
+	if (CONFIG_LAVENDER_CPUFREQ) {
+		lavender_cpufreq_init();  /* SDM660 Gold cluster OSM + CPRh scaling up to 2.21 GHz */
+	}
 
 	/* what a person touches and sees */
 	if (CONFIG_VIRTIO_INPUT) {
@@ -121,6 +126,9 @@ hakios_drivers_init(void)
 	hakios_net_init();             /* en0, if something carries its frames */
 	if (CONFIG_ADRENO_A6XX) {
 		hakios_adreno_init();  /* boot-arg adreno=N: the GPU */
+	}
+	if (CONFIG_LAVENDER_GPU) {
+		lavender_gpu_init();    /* SDM660 Adreno 512 GPU (588 MHz, LavenderGPU service) */
 	}
 	if (CONFIG_BACKLIGHT) {
 		hakios_backlight_init();  /* boot-arg backlight=N: the panel's light, hw.backlight.* */

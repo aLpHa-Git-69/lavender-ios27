@@ -992,6 +992,11 @@ IOMobileFramebuffer::flipStart(void)
 	fPending = FLIP_NONE;
 	if (!gFlip || board == NULL || board->display.scanout_pipe == 0 || board->display.ctl0 == 0 || board->display.flip_region == 0 ||
 	    vinfo.v_physaddr == 0) {
+		if (board != NULL && strcmp(board->name, "lavender") == 0 && gScanout) {
+			unsigned scanSlots = MiniIOSurfaceSetScanout(fWidth, fHeight);
+			IOLog("MiniIOMobileFramebuffer: lavender scanout pool: %u contiguous %ux%u surface(s) below 4 GB\n",
+			    scanSlots, fWidth, fHeight);
+		}
 		return;
 	}
 	/* the display block's registers have a clock only once it is turned on (the firmware takes it away: a read of the
@@ -2039,6 +2044,9 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		} else {
 			fColumn[x] = (uint32_t) (sx + (int64_t) (x - px0) * sw / (px1 - px0));
 		}
+	}
+	if (s->scanoutPhys != 0 && s->info.allocSize != 0) {
+		flush_dcache64((addr64_t) (uintptr_t) s->pixels(), s->info.allocSize, 0);
 	}
 	job.pixels = s->pixels();
 	job.stride = s->info.bytesPerRow;
@@ -3272,10 +3280,13 @@ IOAcceleratorES::setProperties(OSObject * properties)
 			keys->release();
 			return kIOReturnBadArgument;
 		}
-		if (value->getLength() != 0 && !value->isEqualTo(key->isEqualTo(kAcceleratorPluginNameKey) ?
-		    kAcceleratorPluginName : kAcceleratorPluginClassName)) {
-			IOLog("IOAcceleratorES: refusing %s from %s: it is \"%s\" or nothing\n", key->getCStringNoCopy(), who,
-			    key->isEqualTo(kAcceleratorPluginNameKey) ? kAcceleratorPluginName : kAcceleratorPluginClassName);
+		const bool isName = key->isEqualTo(kAcceleratorPluginNameKey);
+		const char * allowed1 = isName ? kAcceleratorPluginName : kAcceleratorPluginClassName;
+		const char * allowed2 = isName ? "LavenderMetal" : "LavenderMetalDevice";
+
+		if (value->getLength() != 0 && !value->isEqualTo(allowed1) && !value->isEqualTo(allowed2)) {
+			IOLog("IOAcceleratorES: refusing %s from %s: it is \"%s\" or \"%s\" or nothing\n", key->getCStringNoCopy(), who,
+			    allowed1, allowed2);
 			keys->release();
 			return kIOReturnBadArgument;
 		}
@@ -3307,11 +3318,17 @@ publishAccelerator(IOService * provider)
 	IOAcceleratorES * accelerator = OSTypeAlloc(IOAcceleratorES);
 	uint32_t metal = 0;
 
-	gAcceleratorTakesProperties = PE_parse_boot_argn("metal", &metal, sizeof(metal)) && metal != 0;
+	const struct hakios_board * board = hakios_board();
+	const bool isLavender = board != NULL && strcmp(board->name, "lavender") == 0;
+	uint32_t lavmetal = isLavender ? 1 : 0;
+
+	(void)PE_parse_boot_argn("metal", &metal, sizeof(metal));
+	(void)PE_parse_boot_argn("lavmetal", &lavmetal, sizeof(lavmetal));
+	gAcceleratorTakesProperties = (metal != 0) || (lavmetal != 0);
 	if (accelerator != NULL && accelerator->init() && accelerator->attach(provider)) {
 		accelerator->setName("sgx");
 		/* (before registerService: whoever finds the service finds it with them) */
-		if (gAcceleratorTakesProperties) {
+		if (gAcceleratorTakesProperties && !isLavender) {
 			accelerator->setProperty(kAcceleratorPluginNameKey, kAcceleratorPluginName);
 			accelerator->setProperty(kAcceleratorPluginClassNameKey, kAcceleratorPluginClassName);
 			/* the first line to look for in the log of such a boot */

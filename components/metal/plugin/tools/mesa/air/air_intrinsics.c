@@ -20,6 +20,7 @@
  */
 
 #include "air_private.h"
+bool air_memcpy_resource_to_slot(struct air_ctx *c, struct air_val *dst, struct air_val *src, uint64_t bytes);
 
 #include <string.h>
 
@@ -1702,6 +1703,9 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       uint64_t bytes;
       if (!air_const_uint(in->operands[3], &bytes))
          return air_error(c, "intrinsic: memcpy of a run-time length");
+      if (dst->ptr.class == AIR_PTR_SLOT &&
+          (src->ptr.class == AIR_PTR_TEXTURE || src->ptr.class == AIR_PTR_SAMPLER))
+         return air_memcpy_resource_to_slot(c, dst, src, bytes);
       /* in 4-byte pieces, which is what every memcpy in the corpus is a
        * multiple of (they copy float vectors out of constant buffers)
        */

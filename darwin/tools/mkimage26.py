@@ -108,7 +108,9 @@ LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
 # aborts without its own shaders (Darwin 27 under QEMU, once MPS had its libraries).
 MPS = 'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/'
 METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions')) + \
-    tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive'))
+    tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive')) + \
+    ('System/Library/Frameworks/CoreImage.framework/default.metallib',
+     'System/Library/PrivateFrameworks/CoreUI.framework/default.metallib')
 # --metal: the Metal libraries that stay out all the same, 0.26 GB of machine learning's and the GPU tools' that
 # nothing on the screen draws with (GESS's MLX, Espresso, MPS's graph and neural network kernels, the GPU trace
 # replayer)
@@ -240,7 +242,9 @@ def selection(minimal):
     # A launchd job is not usable without its executable. Framework-hosted daemons and large
     # /usr programs otherwise fall through the 16.5 resource-size limits and leave clients waiting.
     kept_files = set(KEPT_FILES)
-    if os.environ.get('METAL'):
+    embed_hakios = os.environ.get('EMBED_HAKIOS')
+    has_lav_metal = bool(embed_hakios and os.path.isdir(os.path.join(embed_hakios, 'lib/LavenderMetal.bundle')))
+    if os.environ.get('METAL') or has_lav_metal:
         kept_files.update(METAL_FILES)
     jobs = os.environ.get('LAUNCHDAEMONS')
     if jobs:
@@ -546,10 +550,11 @@ def main():
         os.makedirs(os.path.dirname(hal), exist_ok=True)
         os.symlink('/hakios/lib/HakiosAudio.driver', hal)
     # the Metal plug-in: Metal opens /System/Library/Extensions/<the accelerator's MetalPluginName>.bundle
-    plugin = os.path.join(WORK, 'System/Library/Extensions/HakiosMetal.bundle')
-    if not os.path.lexists(plugin):
-        os.makedirs(os.path.dirname(plugin), exist_ok=True)
-        os.symlink('/hakios/lib/HakiosMetal.bundle', plugin)
+    for bundle in ('HakiosMetal.bundle', 'LavenderMetal.bundle'):
+        plugin = os.path.join(WORK, 'System/Library/Extensions', bundle)
+        if not os.path.lexists(plugin):
+            os.makedirs(os.path.dirname(plugin), exist_ok=True)
+            os.symlink('/hakios/lib/' + bundle, plugin)
     # the jobs are ours (/hakios/LaunchDaemons, from mkjobs.py), as on 16.5: Apple's own lists go
     for rel in ('System/Library/NanoLaunchDaemons', 'System/Library/LaunchAngels', 'System/Library/xpc/launchd.plist'):
         path = os.path.join(WORK, rel)

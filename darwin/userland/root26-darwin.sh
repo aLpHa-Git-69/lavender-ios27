@@ -85,7 +85,11 @@ pac_strip "$OBJ/blue_test"
 $DYN -fobjc-arc -framework Foundation -o "$OBJ/oslog" "$RN/userland/oslog/oslog.m"
 pac_strip "$OBJ/oslog"
 "$LDID" -S"$RN/userland/oslog/oslog.entitlements" "$OBJ/oslog"
-for f in "$OBJ"/init "$OBJ"/stage0 "$OBJ"/child "$OBJ"/var_store "$OBJ"/net_test "$OBJ"/rwtouch "$OBJ"/apfsrw_test "$OBJ"/torch_test "$OBJ"/record_test "$OBJ"/devname_test "$OBJ"/blue_test "$OBJ"/oslog "$OBJ"/*.dylib "$OBJ"/HakiosAudio; do
+if [ "${BOARD:-}" = "lavender" ] && [ "${SKIP_LAVENDER_METAL:-0}" != 1 ] && [ ! -f "$OBJ/LavenderMetal" ]; then
+	bash "$RN/userland/lavender-metal.sh"
+	rm -rf "$OBJ/lavmetal-obj"
+fi
+for f in "$OBJ"/init "$OBJ"/stage0 "$OBJ"/child "$OBJ"/var_store "$OBJ"/net_test "$OBJ"/rwtouch "$OBJ"/apfsrw_test "$OBJ"/torch_test "$OBJ"/record_test "$OBJ"/devname_test "$OBJ"/blue_test "$OBJ"/oslog "$OBJ"/*.dylib "$OBJ"/HakiosAudio "$OBJ"/LavenderMetal; do
 	[ -f "$f" ] || continue
 	ENT_TMP=$(mktemp)
 	"$LDID" -e "$f" > "$ENT_TMP" 2>/dev/null || : > "$ENT_TMP"
@@ -199,6 +203,16 @@ d.update(SetupDone=True, SetupFinishedAllSteps=True, SetupVersion=99, ForceNoBud
          SetupState='SetupUsingAssistant', SetupLastExit=datetime.datetime(2026, 10, 1))
 plistlib.dump(d, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
 PY
+# Disable heavy Liquid Glass multi-pass refraction (Reduce Transparency -> normal blur / translucent chrome)
+# for smooth UI performance on Adreno 512 / SDM660 (lavender)
+python3 - "$T/var/mobile/Library/Preferences/com.apple.Accessibility.plist" <<'PY'
+import os, plistlib, sys
+p = sys.argv[1]
+d = plistlib.load(open(p, 'rb')) if os.path.isfile(p) else {}
+d.update(EnhancedBackgroundContrastEnabled=True, ReduceTransparencyEnabled=True)
+plistlib.dump(d, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
+PY
+printf 'd\t755\t0\t0\t/private/var/root\nd\t755\t0\t0\t/private/var/firmware\nd\t755\t0\t0\t/private/var/firmware/lavender\nd\t755\t0\t0\t/private/var/firmware/lavender/gpu\n' >> "$T/etc/var.skel"
 printf 'd\t755\t0\t0\t/private/var/root/Library/Preferences/ByHost\nd\t755\t501\t501\t/private/var/mobile/Library/Preferences/ByHost\n' >> "$T/etc/var.skel"
 (cd "$T/var" && find . -type f | sed 's|^\./||' | sort) | while read -r f; do
 	case $f in mobile/*) owner=501 ;; *) owner=0 ;; esac
@@ -261,6 +275,14 @@ if [ -f "$OBJ/HakiosMetal" ]; then
 	cp "$OBJ/HakiosMetal" "$T/lib/HakiosMetal.bundle/HakiosMetal"
 	cp "$IOS_REPO/components/metal/plugin/plugin/HakiosMetal.plist" "$T/lib/HakiosMetal.bundle/Info.plist"
 	echo "  the Metal plug-in: lib/HakiosMetal.bundle"
+fi
+# the Adreno 512 Metal plug-in for lavender (darwin/userland/lavender-metal.sh)
+if [ -f "$OBJ/LavenderMetal" ]; then
+	mkdir -p "$T/lib/LavenderMetal.bundle"
+	cp "$OBJ/LavenderMetal" "$T/lib/LavenderMetal.bundle/LavenderMetal"
+	chmod 755 "$T/lib/LavenderMetal.bundle/LavenderMetal"
+	cp "$IOS_REPO/components/lavender-metal/LavenderMetal-Info.plist" "$T/lib/LavenderMetal.bundle/Info.plist"
+	echo "  the Lavender Metal plug-in: lib/LavenderMetal.bundle"
 fi
 
 # mkjobs.py looks for the cryptexes beside the root filesystem, as ios165/ has them
@@ -412,7 +434,15 @@ try:
         major = int(plistlib.load(f)['ProductVersion'].split('.')[0])
 except (OSError, KeyError, ValueError, plistlib.InvalidFileException) as e:
     raise SystemExit(f'root26-darwin.sh: the system version is not in {sys.argv[2]}: {e}')
-flags = {'MobileTimerFlags': {'core_data': {'Enabled': major >= 27}}}
+flags = {
+    'MobileTimerFlags': {'core_data': {'Enabled': major >= 27}},
+    # Disable iOS 26/27 Liquid Glass ("Solarium") refraction in favor of standard normal blur
+    'UIKit': {'Solarium': {'Enabled': False}},
+    'SwiftUI': {'Solarium': {'Enabled': False}},
+    'SpringBoard': {'Solarium': {'Enabled': False}},
+    'CoreUI': {'Solarium': {'Enabled': False}},
+    'ControlCenter': {'Solarium': {'Enabled': False}},
+}
 for domain, features in flags.items():
     with open(f'{sys.argv[1]}/{domain}.plist', 'wb') as f:
         plistlib.dump(features, f)

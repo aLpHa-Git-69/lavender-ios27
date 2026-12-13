@@ -467,6 +467,7 @@ static struct {
 	char part[64];                          /* GPT partition name */
 	uint64_t first_block, nblocks;          /* root partition, 512-byte sectors */
 	uint64_t sys_first_block, sys_nblocks;  /* "system" partition, 512-byte sectors */
+	uint64_t cache_first_block, cache_nblocks; /* "cache" partition (LAVFW1 GPU fw) */
 	uint32_t sec_count;                     /* EXT_CSD SEC_COUNT, 512-byte units */
 	uint32_t rca;                           /* RCA the card answered with */
 	int cmd1_error;                         /* last CMD1 result (probe) */
@@ -4482,11 +4483,12 @@ fail:
 static void
 sdhci_speedup(void)
 {
-	uint32_t mode = 0;
+	uint32_t mode = 3;      /* default HS200 192 MHz (auto-falls back to 50/25 MHz on mismatch); sweetemmc_mode=0 disables */
 	int last = SANTONI_GCC_RATE_25M;
 	int error;
 
-	if (!PE_parse_boot_argn("sweetemmc_mode", &mode, sizeof(mode)) || mode == 0) {
+	(void)PE_parse_boot_argn("sweetemmc_mode", &mode, sizeof(mode));
+	if (mode == 0) {
 		return;
 	}
 	dma_sync(SDHCI_BLOCK, TRUE);
@@ -4593,6 +4595,7 @@ santoni_sdhci_read_blocks(uint64_t lba, uint32_t count, void *buf)
  * transfer (strategy and the log flusher) already serializes on this lock.
  */
 int santoni_emmc_read(uint64_t lba, uint32_t count, void *buf);
+int santoni_emmc_cache_range(uint64_t *first_lba, uint64_t *nblocks);
 
 int
 santoni_emmc_read(uint64_t lba, uint32_t count, void *buf)
@@ -4606,6 +4609,17 @@ santoni_emmc_read(uint64_t lba, uint32_t count, void *buf)
 	error = santoni_sdhci_read_blocks(lba, count, buf);
 	lck_mtx_unlock(&santoni_sdhci_lock);
 	return error;
+}
+
+int
+santoni_emmc_cache_range(uint64_t *first_lba, uint64_t *nblocks)
+{
+	if (!se.ready || se.cache_nblocks == 0) {
+		return ENOENT;
+	}
+	*first_lba = se.cache_first_block;
+	*nblocks = se.cache_nblocks;
+	return 0;
 }
 
 static int
@@ -4777,6 +4791,10 @@ santoni_sdhci_find_partition(const char *want)
 			sys_count = last - first + 1;
 			sys_found = true;
 			continue;
+		}
+		if (strcmp(name, "cache") == 0) {
+			se.cache_first_block = first;
+			se.cache_nblocks = last - first + 1;
 		}
 		if (strcmp(name, want) == 0) {
 			se.first_block = first;

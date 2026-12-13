@@ -192,6 +192,20 @@ config LAVENDER_KEYS
 	  and Volume Up (PM660L GPIO7) on Redmi Note 7 (lavender), ported from lavender-ios16 and feeding
 	  /dev/hakios-touch via hakios_touch_post().
 
+config LAVENDER_CPUFREQ
+	bool "SDM660 (lavender) Gold cluster OSM + CPRh CPU frequency scaling up to 2.21 GHz"
+	default n
+	help
+	  SDM660 Gold cluster (4x Kryo 260 Gold Cortex-A73) OSM + CPRh open-loop frequency/voltage scaling
+	  up to 2208 MHz with automatic safe PLL fallback (1113.6 MHz), ported from lavender-ios16.
+
+config LAVENDER_GPU
+	bool "SDM660 (lavender) Adreno 512 GPU driver and LavenderGPU IOKit service"
+	default n
+	help
+	  Adreno 512 (A5xx) kernel driver (588 MHz GFX3D PLL, GX/CX GDSC, zap shader, SMMU stage-1 identity,
+	  64 KB PM4 ring, VBIF QoS) and LavenderGPU IOKit service for LavenderMetal.bundle.
+
 endmenu
 
 menu "Parts of particular chips and phones"

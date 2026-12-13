@@ -78,8 +78,12 @@
 
 /* ---- what differs between devices ----------------------------------------------------------------- */
 
-enum bl_backend { BL_NONE, BL_DCS, BL_SOFT };
-static const char *const bl_backend_names[] = { "none", "dcs", "soft" };
+extern bool lavender_wled_init(void);
+extern bool lavender_wled_set_brightness(uint32_t level);
+extern bool lavender_wled_set_on(bool on);
+
+enum bl_backend { BL_NONE, BL_DCS, BL_SOFT, BL_WLED };
+static const char *const bl_backend_names[] = { "none", "dcs", "soft", "wled" };
 
 /*
  * What is used: the board's values (board/board.h: arch/arm64/boot/dts/NAME/board.dts backlight { }, and its SoC's
@@ -142,11 +146,15 @@ bl_choose(void)
 		profile.dispcc_ahb_cbcr = board->clocks.dispcc_mdss_ahb_cbcr;
 	}
 	if (!PE_parse_boot_argn("backlight", &mode, sizeof(mode))) {
-		mode = 0;
+		mode = (board != NULL && strcmp(board->name, "lavender") == 0) ? 2 : 0;
 	}
 	mode = mode > 2 ? 2 : mode;
+	if (board != NULL && strcmp(board->name, "lavender") == 0 && profile.backend == BL_NONE && mode >= 2) {
+		profile.backend = BL_WLED;
+	}
 	if (PE_parse_boot_argn("bl_backend", backend, sizeof(backend))) {
-		profile.backend = strcmp(backend, "dcs") == 0 ? BL_DCS : strcmp(backend, "soft") == 0 ? BL_SOFT : BL_NONE;
+		profile.backend = strcmp(backend, "dcs") == 0 ? BL_DCS : strcmp(backend, "soft") == 0 ? BL_SOFT :
+		    strcmp(backend, "wled") == 0 ? BL_WLED : BL_NONE;
 	}
 	if (PE_parse_boot_argn("bl_dsi", &value, sizeof(value))) {
 		profile.dsi = value;
@@ -481,6 +489,21 @@ apply(uint32_t level)
 		}
 		break;
 	}
+	case BL_WLED: {
+		uint32_t raw = (level * 4095u + 500u) / 1000u;
+
+		if (raw < 16u) {
+			raw = 16u;
+		}
+		if (raw == shown_raw && shown_raw != 0) {
+			break;
+		}
+		if (!lavender_wled_set_on(true) || !lavender_wled_set_brightness(raw)) {
+			return false;
+		}
+		shown_raw = raw;
+		break;
+	}
 	default:
 		break;
 	}
@@ -513,6 +536,15 @@ apply_dark(void)
 				soft_redraw();
 			}
 		}
+		break;
+	case BL_WLED:
+		if (shown_raw == 0) {
+			break;
+		}
+		if (!lavender_wled_set_on(false)) {
+			return false;
+		}
+		shown_raw = 0;
 		break;
 	default:
 		break;
@@ -742,6 +774,13 @@ hakios_backlight_init(void)
 		say("backlight: dcs: the panel's brightness is ours: %u to %u, %u byte%s%s, %s mode\n", profile.raw_min,
 		    profile.raw_max, profile.bytes, profile.bytes == 1 ? "" : "s", profile.bytes == 2 ?
 		    (profile.little_endian ? " LSB first" : " MSB first") : "", profile.video_mode ? "video" : "command");
+	}
+	if (profile.backend == BL_WLED) {
+		if (!lavender_wled_init()) {
+			profile.backend = BL_NONE;
+			return;
+		}
+		say("backlight: wled: PM660L WLED4 hardware brightness active (0..4095)\n");
 	}
 	if (profile.backend == BL_NONE) {
 		return;
