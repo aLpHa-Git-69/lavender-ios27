@@ -391,10 +391,13 @@ GenericARMPE::start(IOService * provider)
 static long gBootEpoch;         /* the calendar time at which the system timer read zero */
 static bool gBootEpochKnown;
 
+extern "C" bool lavender_rtc_boot_seconds(uint32_t *out);
+
 static void
 findBootEpoch(void)
 {
-	uint64_t epoch = 0;
+	uint64_t epoch = 0, rtc_off = 0;
+	uint32_t rtc_raw = 0;
 	long earliest;
 	const char * from = "epoch=";
 	clock_sec_t secs;
@@ -405,7 +408,12 @@ findBootEpoch(void)
 	}
 	gBootEpochKnown = true;
 	earliest = build_date_floor(version);
-	if (!PE_parse_boot_argn("epoch", &epoch, sizeof(epoch)) || epoch == 0) {
+	if (PE_parse_boot_argn("rtc_off", &rtc_off, sizeof(rtc_off)) && rtc_off != 0 &&
+	    lavender_rtc_boot_seconds(&rtc_raw)) {
+		epoch = rtc_off + (uint64_t) rtc_raw;
+		from = "PM660 RTC + rtc_off=";
+	}
+	if (epoch == 0 && (!PE_parse_boot_argn("epoch", &epoch, sizeof(epoch)) || epoch == 0)) {
 		IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
 		OSData * data = chosen ? OSDynamicCast(OSData, chosen->getProperty("boot-epoch")) : NULL;
 

@@ -32,7 +32,9 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/input.h>
+#include <sys/errno.h>
 #include <sys/param.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include "board.h"
@@ -133,6 +135,10 @@ keys_read(vm_offset_t chan, uint16_t addr, uint8_t *out)
 	return false;
 }
 
+static void lavender_battery_poll(bool log_always);
+static bool lavender_rtc_init_once(void);
+bool lavender_rtc_boot_seconds(uint32_t *out);
+
 static void
 lavender_keys_thread(__unused void *arg, __unused wait_result_t result)
 {
@@ -145,7 +151,7 @@ lavender_keys_thread(__unused void *arg, __unused wait_result_t result)
 		"power", "vol+", "vol-",
 	};
 	int state[3] = { 0, 0, 0 };
-	unsigned errors = 0;
+	unsigned errors = 0, bat_ticks = 0;
 
 	thread_set_thread_name(current_thread(), "lavender-keys");
 
@@ -173,6 +179,10 @@ lavender_keys_thread(__unused void *arg, __unused wait_result_t result)
 				hakios_touch_post(state[k] ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP,
 				    btn_id[k], 0, 0);
 			}
+		}
+		if (++bat_ticks >= 250u) {
+			bat_ticks = 0;
+			lavender_battery_poll(false);
 		}
 		sleep_ms(20);
 	}
@@ -408,6 +418,8 @@ lavender_spmi_boot_hook(void)
 		hakios_say("LAVENDER SPMI: arbiter unavailable\n");
 		return false;
 	}
+	(void)lavender_rtc_init_once();
+	lavender_battery_poll(true);
 	if (spmi_dump) {
 		static const uint16_t ppids[] = { 0x114u, 0x117u, 0x11au, 0x11du, 0x120u, 0x123u, 0x3d8u, 0x3d9u };
 		for (unsigned k = 0; k < sizeof(ppids) / sizeof(ppids[0]); k++) {
@@ -455,6 +467,188 @@ lavender_spmi_boot_hook(void)
 	return false;
 }
 
+/*
+ * PM660 RTC (PPID 0x060, RTC_RW @ 0x6000) + PM660 FG Gen3 / SMB2 Battery (read-only SPMI).
+ * Publishes hw.rtc_seconds for init/clock_rtc() and kern.hakios.battery_* for SpringBoard.
+ */
+#define LAV_RTC_PPID        0x060u
+#define LAV_RTC_CTRL        0x46u
+#define LAV_RTC_ENABLE      0x80u
+#define LAV_RTC_RDATA0      0x48u
+
+static bool lav_rtc_tried, lav_rtc_ok;
+static uint32_t lav_rtc_boot_sec;
+static uint64_t lav_rtc_boot_abs;
+
+static bool
+lavender_rtc_init_once(void)
+{
+	if (lav_rtc_tried) {
+		return lav_rtc_ok;
+	}
+	lav_rtc_tried = true;
+	if (!lavender_spmi_ensure()) {
+		return false;
+	}
+	uint16_t apid = keys_find_apid(LAV_RTC_PPID, KEYS_MAX_APIDS);
+	vm_offset_t ch = keys_map_chan(apid);
+	uint8_t ctrl = 0, typ = 0, sub = 0;
+	if (ch == 0 || !keys_read(ch, 0x04u, &typ) || !keys_read(ch, 0x05u, &sub) || !keys_read(ch, LAV_RTC_CTRL, &ctrl)) {
+		hakios_say("LAVENDER RTC: PM660 rtc@6000 unreadable (apid=%u)\n", apid);
+		return false;
+	}
+	for (int attempt = 0; attempt < 3; attempt++) {
+		uint8_t b[4], again = 0;
+		bool ok = true;
+		for (int i = 0; i < 4; i++) {
+			ok = ok && keys_read(ch, (uint16_t)(LAV_RTC_RDATA0 + i), &b[i]);
+		}
+		ok = ok && keys_read(ch, LAV_RTC_RDATA0, &again);
+		if (!ok) {
+			return false;
+		}
+		if (again >= b[0] || attempt == 2) {
+			lav_rtc_boot_sec = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+			    ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+			lav_rtc_boot_abs = mach_absolute_time();
+			lav_rtc_ok = (ctrl & LAV_RTC_ENABLE) != 0;
+			hakios_say("LAVENDER RTC: PM660 apid=%u type=%#x/%#x ctrl=%#x raw=%u s\n",
+			    apid, typ, sub, ctrl, lav_rtc_boot_sec);
+			return lav_rtc_ok;
+		}
+	}
+	return false;
+}
+
+bool
+lavender_rtc_boot_seconds(uint32_t *out)
+{
+	if (!lavender_rtc_init_once() || out == NULL) {
+		return false;
+	}
+	*out = lav_rtc_boot_sec;
+	return true;
+}
+
+#if !CONFIG_QCOM_RTC
+static int
+lavender_sysctl_rtc_seconds SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint64_t since = 0, value;
+
+	if (!lav_rtc_ok) {
+		return ENOENT;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - lav_rtc_boot_abs, &since);
+	value = (uint64_t)lav_rtc_boot_sec + since / NSEC_PER_SEC;
+	return SYSCTL_OUT(req, &value, sizeof(value));
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, rtc_seconds, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    lavender_sysctl_rtc_seconds, "Q", "PM660 real-time clock seconds counter");
+#endif
+
+#if !CONFIG_BATTERY_FROM_LOADER
+static int lav_bat_soc = -1, lav_bat_mv = -1, lav_bat_ma = 0, lav_bat_temp_c = 25;
+static int lav_bat_present = 1, lav_bat_usb = 0, lav_bat_charging = 0;
+static int lav_bat_soc_est = 0, lav_bat_action = -1;
+
+SYSCTL_NODE(_kern, OID_AUTO, hakios, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the values HakiOS' drivers keep");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lav_bat_soc, 0, "battery state of charge, 0..100 percent, or -1 if unknown");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_voltage_mv, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lav_bat_mv, 0, "battery voltage in millivolts, or -1 if unknown");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_current_ma, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lav_bat_ma, 0, "battery current in milliamps");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_temperature_c, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lav_bat_temp_c, 0, "battery temperature in Celsius");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_present, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lav_bat_present, 0, "1 if a battery is present");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_charger_present, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lav_bat_usb, 0, "1 if a USB charger is attached");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_charging, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lav_bat_charging, 0, "1 while charging");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc_estimated, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lav_bat_soc_est, 0, "1 if SOC was estimated from voltage");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_charger_action, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lav_bat_action, 0, "charger status register");
+#endif
+
+static void
+lavender_battery_poll(bool log_always)
+{
+#if !CONFIG_BATTERY_FROM_LOADER
+	static bool mapped;
+	static vm_offset_t ch_soc, ch_info, ch_chgr, ch_usbin;
+	static int last_soc = -2, last_usb = -1, last_chg = -1;
+
+	if (!lavender_spmi_ensure()) {
+		return;
+	}
+	if (!mapped) {
+		mapped = true;
+		ch_soc = keys_map_chan(keys_find_apid(0x040u, KEYS_MAX_APIDS));   /* PM660 FG_BATT_SOC @ 0x4000 */
+		ch_info = keys_map_chan(keys_find_apid(0x041u, KEYS_MAX_APIDS));  /* PM660 FG_BATT_INFO @ 0x4100 */
+		ch_chgr = keys_map_chan(keys_find_apid(0x010u, KEYS_MAX_APIDS));  /* PM660 SCHG_CHGR @ 0x1000 */
+		ch_usbin = keys_map_chan(keys_find_apid(0x013u, KEYS_MAX_APIDS)); /* PM660 SCHG_USBIN @ 0x1300 */
+	}
+	uint8_t raw_soc = 0, chg1 = 0, usbin_rt = 0;
+	uint8_t v_lo = 0, v_hi = 0, i_lo = 0, i_hi = 0, t_lo = 0, t_hi = 0;
+	int soc = lav_bat_soc, mv = lav_bat_mv, ma = lav_bat_ma, tc = lav_bat_temp_c;
+	int usb = lav_bat_usb, chg = lav_bat_charging;
+
+	if (ch_soc != 0 && keys_read(ch_soc, 0x09u, &raw_soc)) {
+		soc = (int)(((uint32_t)raw_soc * 100u + 127u) / 255u);
+		if (soc > 100) {
+			soc = 100;
+		}
+	}
+	if (ch_info != 0 && keys_read(ch_info, 0xa0u, &v_lo) && keys_read(ch_info, 0xa1u, &v_hi)) {
+		uint32_t vraw = (uint32_t)v_lo | ((uint32_t)v_hi << 8);
+		int v = (int)(((uint64_t)vraw * 122070ULL) / 1000000ULL);
+		if (v >= 2500 && v <= 5000) {
+			mv = v;
+		}
+	}
+	if (ch_info != 0 && keys_read(ch_info, 0xa2u, &i_lo) && keys_read(ch_info, 0xa3u, &i_hi)) {
+		int16_t iraw = (int16_t)((uint16_t)i_lo | ((uint16_t)i_hi << 8));
+		ma = (int)(((int64_t)iraw * 488281LL) / 1000000LL);
+	}
+	if (ch_info != 0 && keys_read(ch_info, 0x50u, &t_lo) && keys_read(ch_info, 0x51u, &t_hi)) {
+		uint32_t traw = (uint32_t)t_lo | ((uint32_t)t_hi << 8);
+		int t = (int)(traw / 4u) - 273;
+		if (t >= -20 && t <= 80) {
+			tc = t;
+		}
+	}
+	if (ch_usbin != 0 && keys_read(ch_usbin, 0x10u, &usbin_rt)) {
+		usb = (usbin_rt & 0x10u) != 0 ? 1 : 0;
+	}
+	if (ch_chgr != 0 && keys_read(ch_chgr, 0x06u, &chg1)) {
+		uint8_t st = chg1 & 0x07u;
+		chg = (st >= 1u && st <= 4u) ? 1 : 0;
+		lav_bat_action = (int)st;
+	}
+	lav_bat_soc = soc;
+	lav_bat_mv = mv;
+	lav_bat_ma = ma;
+	lav_bat_temp_c = tc;
+	lav_bat_present = 1;
+	lav_bat_usb = usb;
+	lav_bat_charging = chg;
+	if (log_always || soc != last_soc || usb != last_usb || chg != last_chg) {
+		last_soc = soc;
+		last_usb = usb;
+		last_chg = chg;
+		hakios_say("LAVENDER BAT: soc=%d%% vbat=%dmV ibat=%dmA temp=%dC usb=%d chg=%d (raw soc=%#x chg1=%#x usbin=%#x)\n",
+		    soc, mv, ma, tc, usb, chg, raw_soc, chg1, usbin_rt);
+	}
+#else
+	(void)log_always;
+#endif
+}
+
 #else
 
 void
@@ -466,6 +660,9 @@ bool lavender_wled_init(void);
 bool lavender_wled_set_brightness(uint32_t level);
 bool lavender_wled_set_on(bool on);
 bool lavender_spmi_boot_hook(void);
+bool lavender_rtc_boot_seconds(uint32_t *out);
+
+bool lavender_rtc_boot_seconds(__unused uint32_t *out) { return false; }
 
 bool lavender_wled_init(void) { return false; }
 bool lavender_wled_set_brightness(__unused uint32_t level) { return false; }

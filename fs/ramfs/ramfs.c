@@ -29,6 +29,7 @@
 #include <kern/startup.h>
 #include <libkern/libkern.h>
 #include <mach/vm_param.h>
+#include <pexpert/pexpert.h>
 #include <sys/attr.h>
 #include <sys/content_protection.h>
 #include <sys/dirent.h>
@@ -148,6 +149,7 @@ struct ramfs_mount {
 	uint64_t            rm_pages;           /* file pages in use, extended attributes' bytes in pages, rm_slot_bytes in pages */
 	uint64_t            rm_slot_bytes;      /* the files' tables of their pages, together */
 	uint64_t            rm_max_pages;
+	uint64_t            rm_report_pages;    /* reported statfs capacity (avoids false "Storage Full" on <=1.5 GB RAM) */
 	uint64_t            rm_alloc_failures;
 	uint32_t            rm_next_docid;      /* the next document ID given (RAMFSIOC_SET_DOCID keeps it past any set) */
 	uint32_t            rm_mount_time;      /* when this was mounted, seconds: SPOTLIGHT_IOC_GET_MOUNT_TIME */
@@ -2915,6 +2917,12 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 	 * and would not capture.
 	 */
 	rm->rm_max_pages = (max_mem / 2) / PAGE_SIZE;
+	{
+		uint32_t report_gb = max_mem < (2ULL << 30) ? 32u : 0u;
+		(void)PE_parse_boot_argn("ramfs_report_gb", &report_gb, sizeof(report_gb));
+		uint64_t rep = ((uint64_t)report_gb << 30) / PAGE_SIZE;
+		rm->rm_report_pages = rep > rm->rm_max_pages ? rep : rm->rm_max_pages;
+	}
 
 	rm->rm_hash = kalloc_type(struct ramfs_node *, RAMFS_HASH_SIZE, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	rm->rm_root = ramfs_node_alloc(rm, VDIR, NULL);
@@ -2933,12 +2941,12 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 	sp = vfs_statfs(mp);
 	sp->f_bsize = PAGE_SIZE;
 	sp->f_iosize = PAGE_SIZE;
-	sp->f_blocks = rm->rm_max_pages;
-	sp->f_bfree = sp->f_bavail = rm->rm_max_pages;
+	sp->f_blocks = rm->rm_report_pages;
+	sp->f_bfree = sp->f_bavail = rm->rm_report_pages;
 	sp->f_bused = 0;
 	/* there is no table of nodes to run out of; report as many as there could be pages */
-	sp->f_files = rm->rm_max_pages;
-	sp->f_ffree = rm->rm_max_pages - 1;
+	sp->f_files = rm->rm_report_pages;
+	sp->f_ffree = rm->rm_report_pages - 1;
 	strlcpy(sp->f_mntfromname, "ramfs", sizeof(sp->f_mntfromname));
 	return 0;
 }
@@ -3034,9 +3042,9 @@ ramfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 	VFSATTR_RETURN(fsap, f_objcount, nodes);
 	VFSATTR_RETURN(fsap, f_bsize, PAGE_SIZE);
 	VFSATTR_RETURN(fsap, f_iosize, PAGE_SIZE);
-	VFSATTR_RETURN(fsap, f_blocks, rm->rm_max_pages);
-	VFSATTR_RETURN(fsap, f_bfree, rm->rm_max_pages - MIN(used, rm->rm_max_pages));
-	VFSATTR_RETURN(fsap, f_bavail, rm->rm_max_pages - MIN(used, rm->rm_max_pages));
+	VFSATTR_RETURN(fsap, f_blocks, rm->rm_report_pages);
+	VFSATTR_RETURN(fsap, f_bfree, rm->rm_report_pages - MIN(used, rm->rm_report_pages));
+	VFSATTR_RETURN(fsap, f_bavail, rm->rm_report_pages - MIN(used, rm->rm_report_pages));
 	VFSATTR_RETURN(fsap, f_bused, used);
 	VFSATTR_RETURN(fsap, f_files, rm->rm_max_pages);
 	VFSATTR_RETURN(fsap, f_ffree, rm->rm_max_pages - MIN(nodes, rm->rm_max_pages));
