@@ -1591,6 +1591,8 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		}
 	}
 
+	const uint32_t * lastFrom = NULL;
+
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
 		uint32_t * to;
@@ -1668,7 +1670,22 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			const uint32_t * __restrict column = fColumn + cx0;
 			uint32_t * __restrict dstRow = to + cx0;
 			uint32_t n = (uint32_t) (cx1 - cx0);
-			if (fBackBuffer == NULL) {
+			if (fBackBuffer == NULL && blendRow != NULL && n <= fBlendRowSize) {
+				if (from != lastFrom) {
+					uint32_t i = 0;
+					for (; i + 4 <= n; i += 4) {
+						blendRow[i] = from[column[i]];
+						blendRow[i + 1] = from[column[i + 1]];
+						blendRow[i + 2] = from[column[i + 2]];
+						blendRow[i + 3] = from[column[i + 3]];
+					}
+					for (; i < n; i++) {
+						blendRow[i] = from[column[i]];
+					}
+					lastFrom = from;
+				}
+				memcpy(dstRow, blendRow, (size_t) n * 4);
+			} else if (fBackBuffer == NULL) {
 				uint32_t chunk[256];
 				for (uint32_t off = 0; off < n; off += 256) {
 					uint32_t take = n - off < 256 ? n - off : 256;
@@ -2077,8 +2094,9 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	if (cx1 <= cx0 || cy1 <= cy0) {
 		return;
 	}
-	/* (blending, a row of the picture mixed from two: room for it, for every one who draws rows) */
-	if (filter && fBlendRowSize < (uint32_t) sw) {
+	/* (blending / nearest-row cache: room for a full row for every drawer thread) */
+	uint32_t rowNeed = (uint32_t) sw > (uint32_t) (cx1 - cx0) ? (uint32_t) sw : (uint32_t) (cx1 - cx0);
+	if ((filter || fBackBuffer == NULL) && fBlendRowSize < rowNeed) {
 		if (fBlendRow != NULL) {
 			IODelete(fBlendRow, uint32_t, fBlendRowSize);
 		}
@@ -2087,7 +2105,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 				IODelete(fHelperBlend[i], uint32_t, fBlendRowSize);
 			}
 		}
-		fBlendRowSize = (uint32_t) sw;
+		fBlendRowSize = rowNeed;
 		fBlendRow = IONew(uint32_t, fBlendRowSize);
 		for (unsigned i = 0; i + 1 < fThreads; i++) {
 			fHelperBlend[i] = IONew(uint32_t, fBlendRowSize);

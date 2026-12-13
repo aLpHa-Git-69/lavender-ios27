@@ -38,6 +38,7 @@ extern void lavender_touch_init(void);          /* bsd/dev/board/lavender_touch.
 extern void lavender_keys_init(void);           /* bsd/dev/board/lavender_keys.c */
 extern void lavender_cpufreq_init(void);        /* bsd/dev/board/lavender_cpufreq.c */
 extern void lavender_gpu_init(void);            /* bsd/dev/board/lavender_gpu.c */
+extern void lavender_usb_init(void);            /* bsd/dev/board/lavender_usb.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -129,6 +130,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_LAVENDER_GPU) {
 		lavender_gpu_init();    /* SDM660 Adreno 512 GPU (588 MHz, LavenderGPU service) */
+	}
+	if (CONFIG_LAVENDER_USB) {
+		lavender_usb_init();    /* SDM660 DWC3 USB CDC-NCM gadget (192.168.7.2) + live UDP log */
 	}
 	if (CONFIG_BACKLIGHT) {
 		hakios_backlight_init();  /* boot-arg backlight=N: the panel's light, hw.backlight.* */

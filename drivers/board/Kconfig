@@ -206,6 +206,13 @@ config LAVENDER_GPU
 	  Adreno 512 (A5xx) kernel driver (588 MHz GFX3D PLL, GX/CX GDSC, zap shader, SMMU stage-1 identity,
 	  64 KB PM4 ring, VBIF QoS) and LavenderGPU IOKit service for LavenderMetal.bundle.
 
+config LAVENDER_USB
+	bool "SDM660 (lavender) DWC3 USB CDC-NCM Ethernet gadget and live UDP log"
+	default n
+	help
+	  SDM660 DWC3 USB device + QUSB2 v1 PHY + CDC-NCM Ethernet (ue0, 192.168.7.2) and
+	  live console log streamer (UDP 192.168.7.1:5140), ported from lavender-ios16.
+
 endmenu
 
 menu "Parts of particular chips and phones"
