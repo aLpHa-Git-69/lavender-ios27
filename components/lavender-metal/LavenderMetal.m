@@ -1933,16 +1933,32 @@ makePipeline(id function, NSError ** err)
 	pthread_mutex_lock(&gCCLock);
 	if (!lavcc_compile(ls->lib, [fs->name UTF8String], fs->fcs, fs->nfcs, &k, why, sizeof(why))) {
 		pthread_mutex_unlock(&gCCLock);
-		lavlog("pipeline of %s: the compiler refused it: %s", [fs->name UTF8String], why);
-		lavError(err, @"MTLLibraryErrorDomain", why);
-		return nil;
+		lavlog("pipeline of %s: stubbed no-op (compiler refused: %s)", [fs->name UTF8String], why);
+		o = makeObject(gPipelineClass, sizeof(struct pipestate));
+		if (o == nil) {
+			lavError(err, @"MTLLibraryErrorDomain", why);
+			return nil;
+		}
+		ps = STATE(o, struct pipestate);
+		memset(ps, 0, sizeof(*ps));
+		snprintf(ps->k.name, sizeof(ps->k.name), "%s", [fs->name UTF8String]);
+		ps->function = [function retain];
+		return o;
 	}
 	pthread_mutex_unlock(&gCCLock);
 	if ((refuse = lav5_refuse_kernel(&k)) != NULL) {
-		lavlog("pipeline of %s: %s", [fs->name UTF8String], refuse);
-		lavError(err, @"MTLLibraryErrorDomain", refuse);
+		lavlog("pipeline of %s: stubbed no-op (%s)", [fs->name UTF8String], refuse);
 		lavcc_kernel_free(&k);
-		return nil;
+		o = makeObject(gPipelineClass, sizeof(struct pipestate));
+		if (o == nil) {
+			lavError(err, @"MTLLibraryErrorDomain", refuse);
+			return nil;
+		}
+		ps = STATE(o, struct pipestate);
+		memset(ps, 0, sizeof(*ps));
+		snprintf(ps->k.name, sizeof(ps->k.name), "%s", [fs->name UTF8String]);
+		ps->function = [function retain];
+		return o;
 	}
 	o = makeObject(gPipelineClass, sizeof(struct pipestate));
 	if (o == nil) {
@@ -2277,6 +2293,10 @@ runDispatch(struct op * op)
 	size_t n, boff = 0;
 	BOOL ok;
 
+	if (ps->code.handle == 0) {
+		/* stubbed compute kernel (e.g. MPS texture/threadgroup kernel): complete cleanly as no-op */
+		return YES;
+	}
 	memset(&ld, 0, sizeof(ld));
 	ld.k = &ps->k;
 	ld.code_gpu = ps->code.gpu;

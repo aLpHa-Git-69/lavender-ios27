@@ -678,6 +678,158 @@ lav_read_cache_fw(const char *name, void *buf, uint32_t max, uint32_t *len)
 	return 0;
 }
 
+/*
+ * LAVUPD1: single-file overlay updater stored at LBA 512 (256 KiB offset) of the
+ * Android "cache" partition (well past the 48 KiB LAVFW1 GPU firmware bundle).
+ * Allows updating /hakios/lib/LavenderMetal.bundle/LavenderMetal (~7.8 MB) on APFS
+ * without ever reflashing the 4.5 GB userdata rootfs. Idempotent via IEEE CRC32.
+ */
+#define LAVUPD_LBA_OFF   512u
+#define LAVUPD_MAX_BYTES (16u << 20)
+#define LAVUPD_CHUNK     32768u
+
+struct lavupd_hdr {
+	char magic[8];          /* "LAVUPD1\0" */
+	uint32_t size;
+	uint32_t crc32;
+	char path[256];
+};
+
+static uint32_t
+lav_crc32_update(uint32_t crc, const uint8_t *buf, size_t n)
+{
+	crc = ~crc;
+	for (size_t i = 0; i < n; i++) {
+		crc ^= buf[i];
+		for (int b = 0; b < 8; b++) {
+			crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+		}
+	}
+	return ~crc;
+}
+
+static void
+lav_apply_cache_update(void)
+{
+	uint64_t base_lba = 0, nblocks = 0;
+	uint8_t sec[512];
+	struct lavupd_hdr hdr;
+	char path[257];
+	uint8_t *chunk = NULL;
+	vnode_t vp = NULLVP;
+	vfs_context_t ctx = vfs_context_kernel();
+	uint32_t crc = 0, rem, lba_off, off;
+	int err;
+
+	if (santoni_emmc_cache_range(&base_lba, &nblocks) != 0 || nblocks < LAVUPD_LBA_OFF + 64u) {
+		return;
+	}
+	if (santoni_emmc_read(base_lba + LAVUPD_LBA_OFF, 1, sec) != 0) {
+		return;
+	}
+	memcpy(&hdr, sec, sizeof(hdr));
+	if (memcmp(hdr.magic, "LAVUPD1\0", 8) != 0 || hdr.size == 0 || hdr.size > LAVUPD_MAX_BYTES) {
+		return;
+	}
+	if ((uint64_t)LAVUPD_LBA_OFF + 1u + ((uint64_t)hdr.size + 511u) / 512u > nblocks) {
+		hakios_say("LAVUPD: payload exceeds cache partition\n");
+		return;
+	}
+	memcpy(path, hdr.path, 256);
+	path[256] = '\0';
+	if (path[0] != '/') {
+		return;
+	}
+	vm_offset_t cva = 0;
+	if (kmem_alloc(kernel_map, &cva, LAVUPD_CHUNK, KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		hakios_say("LAVUPD: kmem_alloc failed\n");
+		return;
+	}
+	chunk = (uint8_t *)cva;
+
+	/* Check if target file already matches size + CRC32 (idempotent fast skip). */
+	if (vnode_open(path, FREAD, 0, 0, &vp, ctx) == 0 && vp != NULLVP) {
+		uint32_t cur_crc = 0, cur_total = 0;
+		off = 0;
+		for (;;) {
+			int resid = 0;
+			err = vn_rdwr(UIO_READ, vp, (caddr_t)chunk, (int)LAVUPD_CHUNK, (off_t)off,
+			    UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+			uint32_t got = LAVUPD_CHUNK - (uint32_t)resid;
+			if (err != 0 || got == 0) {
+				break;
+			}
+			cur_crc = lav_crc32_update(cur_crc, chunk, got);
+			cur_total += got;
+			off += got;
+			if (cur_total > hdr.size) {
+				break;
+			}
+		}
+		(void)vnode_close(vp, FREAD, ctx);
+		vp = NULLVP;
+		if (cur_total == hdr.size && cur_crc == hdr.crc32) {
+			hakios_say("LAVUPD: %s already up to date (%u bytes, crc=%#08x)\n", path, hdr.size, hdr.crc32);
+			kmem_free(kernel_map, cva, LAVUPD_CHUNK);
+			return;
+		}
+	}
+
+	/* Verify cache payload CRC32 before modifying APFS. */
+	rem = hdr.size;
+	lba_off = LAVUPD_LBA_OFF + 1u;
+	crc = 0;
+	while (rem > 0) {
+		uint32_t take = rem > LAVUPD_CHUNK ? LAVUPD_CHUNK : rem;
+		uint32_t nsec = (take + 511u) / 512u;
+		if (santoni_emmc_read(base_lba + lba_off, nsec, chunk) != 0) {
+			hakios_say("LAVUPD: eMMC read failed at lba+%u\n", lba_off);
+			kmem_free(kernel_map, cva, LAVUPD_CHUNK);
+			return;
+		}
+		crc = lav_crc32_update(crc, chunk, take);
+		rem -= take;
+		lba_off += nsec;
+	}
+	if (crc != hdr.crc32) {
+		hakios_say("LAVUPD: CRC32 mismatch (got %#08x want %#08x); skipped\n", crc, hdr.crc32);
+		kmem_free(kernel_map, cva, LAVUPD_CHUNK);
+		return;
+	}
+
+	/* Stream verified payload into APFS file. */
+	err = vnode_open(path, FWRITE | O_CREAT | O_TRUNC, 0755, 0, &vp, ctx);
+	if (err != 0 || vp == NULLVP) {
+		hakios_say("LAVUPD: open %s for write failed: %d\n", path, err);
+		kmem_free(kernel_map, cva, LAVUPD_CHUNK);
+		return;
+	}
+	rem = hdr.size;
+	lba_off = LAVUPD_LBA_OFF + 1u;
+	off = 0;
+	while (rem > 0) {
+		uint32_t take = rem > LAVUPD_CHUNK ? LAVUPD_CHUNK : rem;
+		uint32_t nsec = (take + 511u) / 512u;
+		int resid = 0;
+		if (santoni_emmc_read(base_lba + lba_off, nsec, chunk) != 0) {
+			hakios_say("LAVUPD: read error during write at off %u\n", off);
+			break;
+		}
+		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)chunk, (int)take, (off_t)off,
+		    UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+		if (err != 0 || resid != 0) {
+			hakios_say("LAVUPD: write error %d (resid %d) at off %u\n", err, resid, off);
+			break;
+		}
+		rem -= take;
+		lba_off += nsec;
+		off += take;
+	}
+	(void)vnode_close(vp, FWRITE, ctx);
+	kmem_free(kernel_map, cva, LAVUPD_CHUNK);
+	hakios_say("LAVUPD: installed %s (%u/%u bytes, crc=%#08x)\n", path, off, hdr.size, hdr.crc32);
+}
+
 /* Read a whole file (at most max bytes) into buf; *len gets its size. */
 static int
 lav_read_file(const char *name, void *buf, uint32_t max, uint32_t *len)
@@ -3039,6 +3191,7 @@ lavender_gpu_thread(__unused void *arg, __unused wait_result_t wr_)
 	} else {
 		lav_wait_root();
 	}
+	lav_apply_cache_update();
 	if (step >= 6u && !lav_firmware_present()) {
 		hakios_say("LAVGPU: GPU firmware (a512_zap.mdt / a530_pm4.fw / a530_pfp.fw) not installed; "
 		    "copy from Android /vendor/firmware to /usr/share/firmware/lavender/gpu/ to enable Adreno 512 Metal\n");

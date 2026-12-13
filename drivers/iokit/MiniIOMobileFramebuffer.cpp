@@ -428,6 +428,8 @@ struct rec_frame {
 };
 
 extern "C" uint64_t loader_recording[3];        /* { physical address, bytes, kernel address }: osfmk/arm64/loader_return.c */
+extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+extern "C" ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 
 /*
  * The panel's light made in software (bsd/dev/board/backlight.c, backend soft: a machine whose panel's
@@ -846,6 +848,24 @@ IOMobileFramebuffer::start(IOService * provider)
 	fPanelWidth = vinfo.v_width;
 	fPanelHeight = vinfo.v_height;
 	fRowBytes = vinfo.v_rowbytes;
+	{
+		const struct hakios_board * b = hakios_board();
+		uint32_t fb_wc = (b != NULL && strcmp(b->name, "lavender") == 0) ? 1 : 0;
+		(void) PE_parse_boot_argn("fb_wc", &fb_wc, sizeof(fb_wc));
+		if (fb_wc != 0) {
+			ppnum_t fbpn = pmap_find_phys(kernel_pmap, (addr64_t) vinfo.v_baseaddr);
+			if (fbpn != 0) {
+				vm_offset_t wc = ml_io_map_wcomb((vm_offset_t) ptoa_64(fbpn),
+				    (vm_size_t) fPanelHeight * fRowBytes);
+				if (wc != 0) {
+					fBase = (uint8_t *) wc;
+					IOLog("MiniIOMobileFramebuffer: Write-Combine panel mapping active (pa %#llx, %u KB)\n",
+					    (unsigned long long) ptoa_64(fbpn),
+					    (unsigned) (((size_t) fPanelHeight * fRowBytes) >> 10));
+				}
+			}
+		}
+	}
 	uint32_t width = kFBDefaultWidth, height = kFBDefaultHeight, ownScale = kFBDefaultScale;
 	{
 		IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
