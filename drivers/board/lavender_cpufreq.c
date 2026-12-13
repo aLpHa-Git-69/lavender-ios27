@@ -59,18 +59,22 @@ gold_rcg_update(volatile uint32_t *cmd)
 	return ETIMEDOUT;
 }
 
+extern bool lavender_spmi_boot_hook(void);
+
 static void
 gold_pll_fallback(uint32_t l)
 {
 	vm_offset_t pll, rcg;
 	volatile uint32_t *p, *cmd, *cf;
 	uint32_t oldl, mode, cfg;
+	bool raised_v = lavender_spmi_boot_hook();
+	uint32_t max_l = raised_v ? 0x5bu : 0x3au;	/* 0x5b = 1747.2 MHz when Gold rail >= 860 mV; else 1113.6 MHz */
 
 	if (l == 0) {
 		return;
 	}
-	if (l > 0x3au) {
-		l = 0x3au;	/* 1113.6 MHz safe without raising rail voltage */
+	if (l > max_l) {
+		l = max_l;
 	}
 	pll = ml_io_map(0x17816000ull, 0x1000);
 	rcg = ml_io_map(0x17811000ull, 0x1000);
@@ -119,8 +123,8 @@ void
 lavender_cpufreq_init(void)
 {
 	const struct hakios_board *board = hakios_board();
-	uint32_t req = 2208u;	/* max Gold clock (2.21 GHz) by default on lavender */
-	uint32_t cpul = 0;
+	uint32_t req = 0u;	/* default safe direct Gold PLL (up to 1.75 GHz via SPMI rail check); OSM opt-in via sweetcpufreq= */
+	uint32_t cpul = 0x5bu;	/* 1747.2 MHz if Gold rail >= 860 mV, else auto-capped to 0x3a (1113.6 MHz) */
 	static bool done;
 
 	if (board == NULL || strcmp(board->name, "lavender") != 0) {

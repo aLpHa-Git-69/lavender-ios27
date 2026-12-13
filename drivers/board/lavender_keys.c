@@ -267,6 +267,7 @@ static bool wled_inited, wled_ok;
 bool lavender_wled_init(void);
 bool lavender_wled_set_brightness(uint32_t level);
 bool lavender_wled_set_on(bool on);
+bool lavender_spmi_boot_hook(void);
 
 static vm_offset_t
 keys_map_wr_chan(uint16_t apid)
@@ -392,6 +393,68 @@ lavender_wled_set_on(bool on)
 	return keys_write(wled_ctrl_wr, 0x46u, en);
 }
 
+/*
+ * 0336/0337/0339: PM660 SMPS rail probe & safe voltage check for Gold PLL boost
+ * (unlocks 1.75 GHz L=0x5b when Gold rail is already >= 860 mV or raised to 868 mV).
+ */
+bool
+lavender_spmi_boot_hook(void)
+{
+	uint32_t spmi_dump = 1, cpuv = 868, cpupp = 0x117u; /* PM660 S2 = APC1 Gold rail */
+	(void)PE_parse_boot_argn("sweetspmi", &spmi_dump, sizeof(spmi_dump));
+	(void)PE_parse_boot_argn("sweetcpuv", &cpuv, sizeof(cpuv));
+	(void)PE_parse_boot_argn("sweetcpupp", &cpupp, sizeof(cpupp));
+	if (!lavender_spmi_ensure()) {
+		hakios_say("LAVENDER SPMI: arbiter unavailable\n");
+		return false;
+	}
+	if (spmi_dump) {
+		static const uint16_t ppids[] = { 0x114u, 0x117u, 0x11au, 0x11du, 0x120u, 0x123u, 0x3d8u, 0x3d9u };
+		for (unsigned k = 0; k < sizeof(ppids) / sizeof(ppids[0]); k++) {
+			uint16_t apid = keys_find_apid(ppids[k], KEYS_MAX_APIDS);
+			if (apid == KEYS_NO_APID) {
+				continue;
+			}
+			vm_offset_t ch = keys_map_chan(apid);
+			uint8_t typ = 0, sub = 0, vlo = 0, vhi = 0, en = 0;
+			(void)keys_read(ch, 0x04u, &typ);
+			(void)keys_read(ch, 0x05u, &sub);
+			(void)keys_read(ch, 0x40u, &vlo);
+			(void)keys_read(ch, 0x41u, &vhi);
+			(void)keys_read(ch, 0x46u, &en);
+			uint32_t mv = (uint32_t)vlo | ((uint32_t)vhi << 8);
+			hakios_say("LAVENDER SPMI: ppid=%#05x apid=%u type=%#04x/%#04x vset=%u mV en=%#04x\n",
+			    ppids[k], apid, typ, sub, mv, en);
+		}
+	}
+	if (cpuv >= 700u && cpuv <= 868u && cpupp >= 0x114u && cpupp <= 0x123u) {
+		uint16_t apid = keys_find_apid((uint16_t)cpupp, KEYS_MAX_APIDS);
+		if (apid != KEYS_NO_APID) {
+			vm_offset_t rdch = keys_map_chan(apid);
+			vm_offset_t wrch = keys_map_wr_chan(apid);
+			uint8_t vlo = 0, vhi = 0;
+			(void)keys_read(rdch, 0x40u, &vlo);
+			(void)keys_read(rdch, 0x41u, &vhi);
+			uint32_t old_mv = (uint32_t)vlo | ((uint32_t)vhi << 8);
+			bool wok = false;
+			uint32_t new_mv = old_mv;
+			if (old_mv < cpuv - 8u) {
+				wok = keys_write(wrch, 0x40u, (uint8_t)(cpuv & 0xffu)) &&
+				    keys_write(wrch, 0x41u, (uint8_t)((cpuv >> 8) & 0xffu));
+				spin_us(1000);
+				uint8_t nlo = 0, nhi = 0;
+				(void)keys_read(rdch, 0x40u, &nlo);
+				(void)keys_read(rdch, 0x41u, &nhi);
+				new_mv = (uint32_t)nlo | ((uint32_t)nhi << 8);
+			}
+			hakios_say("LAVENDER SPMI: cpu rail %#05x (apid=%u) %u -> %u mV (req %u, wr=%d)\n",
+			    cpupp, apid, old_mv, new_mv, cpuv, wok ? 1 : 0);
+			return new_mv >= cpuv - 8u;
+		}
+	}
+	return false;
+}
+
 #else
 
 void
@@ -402,9 +465,11 @@ lavender_keys_init(void)
 bool lavender_wled_init(void);
 bool lavender_wled_set_brightness(uint32_t level);
 bool lavender_wled_set_on(bool on);
+bool lavender_spmi_boot_hook(void);
 
 bool lavender_wled_init(void) { return false; }
 bool lavender_wled_set_brightness(__unused uint32_t level) { return false; }
 bool lavender_wled_set_on(__unused bool on) { return false; }
+bool lavender_spmi_boot_hook(void) { return false; }
 
 #endif /* ARM64_BOARD_CONFIG_BCM2837 */

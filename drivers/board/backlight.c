@@ -149,7 +149,7 @@ bl_choose(void)
 		mode = (board != NULL && strcmp(board->name, "lavender") == 0) ? 2 : 0;
 	}
 	mode = mode > 2 ? 2 : mode;
-	if (board != NULL && strcmp(board->name, "lavender") == 0 && profile.backend == BL_NONE && mode >= 2) {
+	if (board != NULL && strcmp(board->name, "lavender") == 0 && mode >= 2) {
 		profile.backend = BL_WLED;
 	}
 	if (PE_parse_boot_argn("bl_backend", backend, sizeof(backend))) {

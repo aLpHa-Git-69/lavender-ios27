@@ -903,6 +903,26 @@ deviceNewQueueMax(id self, SEL _cmd, __unused uint64_t max)
 	return deviceNewQueue(self, _cmd);
 }
 
+static id queueCommandBuffer(id self, __unused SEL _cmd);
+
+static id
+queueCommandBufferDesc(id self, SEL _cmd, __unused id desc)
+{
+	return queueCommandBuffer(self, _cmd);
+}
+
+static BOOL
+queueYes1(__unused id self, __unused SEL _cmd, __unused uint64_t a)
+{
+	return YES;
+}
+
+static BOOL
+queueYes2(__unused id self, __unused SEL _cmd, __unused uint64_t a, __unused int16_t b)
+{
+	return YES;
+}
+
 static id
 deviceNewQueueDesc(id self, SEL _cmd, __unused id desc)
 {
@@ -2428,8 +2448,70 @@ cbCommitDeadline(id self, SEL _cmd, __unused uint64_t deadline)
 }
 
 static void
+cbSetProtection(__unused id self, __unused SEL _cmd, __unused uint64_t options)
+{
+}
+
+static uint64_t
+cbProtection(__unused id self, __unused SEL _cmd)
+{
+	return 0;
+}
+
+static void
+cbSetResponsible(__unused id self, __unused SEL _cmd, __unused const unsigned int * ids, __unused uint64_t count)
+{
+}
+
+static void
+cbEventNoop(__unused id self, __unused SEL _cmd, __unused id ev, __unused uint64_t val)
+{
+}
+
+static void
 encSetThreadgroupPacking(__unused id self, __unused SEL _cmd, __unused BOOL disabled)
 {
+}
+
+static void
+encNoopU32(__unused id self, __unused SEL _cmd, __unused uint32_t v)
+{
+}
+
+static void
+encNoopObj(__unused id self, __unused SEL _cmd, __unused id obj)
+{
+}
+
+static void
+encNoopObjU64(__unused id self, __unused SEL _cmd, __unused id obj, __unused uint64_t a)
+{
+}
+
+static void
+encNoopObjU64x2(__unused id self, __unused SEL _cmd, __unused id obj, __unused uint64_t a, __unused uint64_t b)
+{
+}
+
+static void
+encNoopPtrU64x2(__unused id self, __unused SEL _cmd, __unused const void * p, __unused uint64_t a, __unused uint64_t b)
+{
+}
+
+static void
+encNoopPtrU64x3(__unused id self, __unused SEL _cmd, __unused const void * p, __unused uint64_t a, __unused uint64_t b, __unused uint64_t c)
+{
+}
+
+static void
+encNoopU64x3(__unused id self, __unused SEL _cmd, __unused uint64_t a, __unused uint64_t b, __unused uint64_t c)
+{
+}
+
+static uint64_t
+encZero(__unused id self, __unused SEL _cmd)
+{
+	return 0;
 }
 
 static void
@@ -2579,6 +2661,19 @@ deviceMinTexAlign(__unused id self, __unused SEL _cmd, __unused uint64_t fmt)
 	return 64;
 }
 
+static LavSize
+deviceMaxThreadsPerTG(__unused id self, __unused SEL _cmd)
+{
+	LavSize s = { 1024, 1024, 1024 };
+	return s;
+}
+
+static uint64_t
+deviceSharedMem(__unused id self, __unused SEL _cmd)
+{
+	return 64ull << 20;
+}
+
 static BOOL
 deviceYes(__unused id self, __unused SEL _cmd)
 {
@@ -2701,7 +2796,16 @@ registerComputeClasses(Class device)
 		ADD(gComputeClass, "dispatchThreads:threadsPerThreadgroup:", cencDispatchThreads, "v@:{_MTLSize=QQQ}{_MTLSize=QQQ}");
 		ADD(gComputeClass, "setThreadgroupMemoryLength:atIndex:", cencSharedLength, "v@:QQ");
 		ADD(gComputeClass, "useResource:usage:", cencUseResource, "v@:@Q");
+		ADD(gComputeClass, "useResources:count:usage:", encNoopPtrU64x2, "v@:r^@QQ");
+		ADD(gComputeClass, "useHeap:", encNoopObj, "v@:@");
+		ADD(gComputeClass, "useHeaps:count:", encNoopObjU64, "v@:r^@Q");
+		ADD(gComputeClass, "updateFence:", encNoopObj, "v@:@");
+		ADD(gComputeClass, "waitForFence:", encNoopObj, "v@:@");
 		ADD(gComputeClass, "memoryBarrierWithScope:", cencNothing, "v@:Q");
+		ADD(gComputeClass, "memoryBarrierWithResources:count:", encNoopObjU64, "v@:r^@Q");
+		ADD(gComputeClass, "setSubstream:", encNoopU32, "v@:I");
+		ADD(gComputeClass, "signalProgress:", encNoopU32, "v@:I");
+		ADD(gComputeClass, "waitForProgress:", encNoopU32, "v@:I");
 		ADD(gComputeClass, "setThreadgroupPackingDisabled:", encSetThreadgroupPacking, "v@:B");
 		ADD(gComputeClass, "endEncoding", cencEnd, "v@:");
 		objc_registerClassPair(gComputeClass);
@@ -2751,6 +2855,12 @@ registerObjectClasses(Class device)
 		ADD(gQueueClass, "dealloc", queueDealloc, "v@:");
 		ADD(gQueueClass, "commandBuffer", queueCommandBuffer, "@@:");
 		ADD(gQueueClass, "commandBufferWithUnretainedReferences", queueCommandBuffer, "@@:");
+		ADD(gQueueClass, "commandBufferWithDescriptor:", queueCommandBufferDesc, "@@:@");
+		ADD(gQueueClass, "setGPUPriority:", queueYes1, "B@:Q");
+		ADD(gQueueClass, "setGPUPriority:offset:", queueYes2, "B@:Qs");
+		ADD(gQueueClass, "setBackgroundGPUPriority:", queueYes1, "B@:Q");
+		ADD(gQueueClass, "setBackgroundGPUPriority:offset:", queueYes2, "B@:Qs");
+		ADD(gQueueClass, "isProfilingEnabled", deviceNo, "B@:");
 		objc_registerClassPair(gQueueClass);
 		ADD(device, "newCommandQueue", deviceNewQueue, "@@:");
 		ADD(device, "newCommandQueueWithMaxCommandBufferCount:", deviceNewQueueMax, "@@:Q");
@@ -2766,6 +2876,12 @@ registerObjectClasses(Class device)
 		ADD(gCommandBufferClass, "commandQueue", cbQueue, "@@:");
 		ADD(gCommandBufferClass, "commit", cbCommit, "v@:");
 		ADD(gCommandBufferClass, "commitWithDeadline:", cbCommitDeadline, "v@:Q");
+		ADD(gCommandBufferClass, "commitAndHold", cbCommit, "v@:");
+		ADD(gCommandBufferClass, "setProtectionOptions:", cbSetProtection, "v@:Q");
+		ADD(gCommandBufferClass, "protectionOptions", cbProtection, "Q@:");
+		ADD(gCommandBufferClass, "setResponsibleTaskIDs:count:", cbSetResponsible, "v@:r^IQ");
+		ADD(gCommandBufferClass, "encodeSignalEvent:value:", cbEventNoop, "v@:@Q");
+		ADD(gCommandBufferClass, "encodeWaitForEvent:value:", cbEventNoop, "v@:@Q");
 		ADD(gCommandBufferClass, "enqueue", cbEnqueue, "v@:");
 		ADD(gCommandBufferClass, "waitUntilCompleted", cbWait, "v@:");
 		ADD(gCommandBufferClass, "waitUntilScheduled", cbWait, "v@:");
@@ -2796,6 +2912,8 @@ registerObjectClasses(Class device)
 		ADD(gBlitClass, "fillBuffer:range:value:", encFill, "v@:@{_NSRange=QQ}C");
 		ADD(gBlitClass, "endEncoding", encEnd, "v@:");
 		ADD(gBlitClass, "synchronizeResource:", encNothing, "v@:@");
+		ADD(gBlitClass, "updateFence:", encNoopObj, "v@:@");
+		ADD(gBlitClass, "waitForFence:", encNoopObj, "v@:@");
 		ADD(gBlitClass, "setThreadgroupPackingDisabled:", encSetThreadgroupPacking, "v@:B");
 		objc_registerClassPair(gBlitClass);
 	}
@@ -2837,6 +2955,8 @@ lavenderMetalLoad(void)
 	ADD(cls, "minimumTextureBufferAlignmentForPixelFormat:", deviceMinTexAlign, "Q@:Q");
 	ADD(cls, "targetDeviceInfo", deviceTargetDeviceInfo, "r^{MTLTargetDeviceArch=QI*}@:");
 	ADD(cls, "targetDeviceArchitecture", deviceTargetDeviceArchitecture, "@@:");
+	ADD(cls, "maxThreadsPerThreadgroup", deviceMaxThreadsPerTG, "{_MTLSize=QQQ}@:");
+	ADD(cls, "sharedMemorySize", deviceSharedMem, "Q@:");
 	ADD(cls, "dedicatedMemorySize", deviceZero, "Q@:");
 	ADD(cls, "featureProfile", deviceOne, "Q@:");
 	registerObjectClasses(cls);
