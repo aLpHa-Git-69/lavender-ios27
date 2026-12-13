@@ -36,6 +36,8 @@
 extern "C" {
 int lavender_gpu_service_ready(void);
 uint32_t lavender_gpu_service_submit(const uint32_t * dwords, uint32_t count, int * status);
+uint32_t lavender_gpu_service_submit_ex(const uint32_t * dwords, uint32_t count, int * status, int nowait);
+int lavender_gpu_service_wait(uint32_t seq);
 void LavenderGPUStart(void);
 void LavenderGPUSelfTest(void);
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
@@ -51,6 +53,8 @@ enum {
 	kLavMetal       = 5,
 	kLavSurfaceInfo = 6,
 	kLavSurfaceSync = 7,
+	kLavWaitFence   = 8,
+	kLavStats       = 9,
 };
 
 #define LAV_BUFFERS     1024
@@ -291,7 +295,7 @@ class LavenderGPUUserClient : public IOUserClient
 	IOReturn bufferFree(uint32_t handle);
 	IOReturn submit(IOExternalMethodArguments * args, struct lav_submit_out * out);
 	IOReturn submitBuf(const struct lav_submit_buf * request, struct lav_submit_out * out);
-	IOReturn run(uint32_t * words, size_t size, struct lav_submit_out * out);
+	IOReturn run(uint32_t * words, size_t size, struct lav_submit_out * out, bool nowait = false);
 	IOReturn surfaceInfo(struct lav_surface_info * request);
 	IOReturn surfaceSync(const struct lav_surface_sync * request);
 
@@ -474,17 +478,17 @@ LavenderGPUUserClient::submit(IOExternalMethodArguments * args, struct lav_submi
 	} else {
 		memcpy(words, args->structureInput, size);
 	}
-	return run(words, size, out);
+	return run(words, size, out, false);
 }
 
 IOReturn
-LavenderGPUUserClient::run(uint32_t * words, size_t size, struct lav_submit_out * out)
+LavenderGPUUserClient::run(uint32_t * words, size_t size, struct lav_submit_out * out, bool nowait)
 {
 	IOReturn ret = kIOReturnSuccess;
 	int status = 0;
 
 	IOLockLock(gLavLock);
-	out->fence = lavender_gpu_service_submit(words, (uint32_t)(size / 4), &status);
+	out->fence = lavender_gpu_service_submit_ex(words, (uint32_t)(size / 4), &status, nowait ? 1 : 0);
 	if (out->fence != 0) {
 		gLavSubmits++;
 		gLavLast = out->fence;
@@ -530,7 +534,7 @@ LavenderGPUUserClient::submitBuf(const struct lav_submit_buf * request, struct l
 		IOFreeData(words, size);
 		return ret;
 	}
-	return run(words, size, out);
+	return run(words, size, out, (request->pad & 1u) != 0);
 }
 
 IOReturn
@@ -589,7 +593,7 @@ LavenderGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 	bzero(&r, sizeof(r));
 	switch (selector) {
 	case kLavInfo:
-		r.info.version = 1;
+		r.info.version = 3;
 		r.info.ready = lavender_gpu_service_ready() ? 1 : 0;
 		r.info.submits = gLavSubmits;
 		r.info.last_fence = gLavLast;
@@ -647,6 +651,23 @@ LavenderGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 		}
 		memcpy(&r.surfSync, args->structureInput, sizeof(r.surfSync));
 		ret = surfaceSync(&r.surfSync);
+		break;
+	case kLavWaitFence:
+		if (args->structureInput == NULL || size < sizeof(uint32_t)) {
+			return kIOReturnBadArgument;
+		}
+		if (!lavender_gpu_service_ready()) {
+			return kIOReturnNotReady;
+		}
+		{
+			uint32_t seq = 0;
+			memcpy(&seq, args->structureInput, sizeof(seq));
+			int werr = lavender_gpu_service_wait(seq);
+			ret = werr == 0 ? kIOReturnSuccess : kIOReturnTimeout;
+		}
+		break;
+	case kLavStats:
+		ret = kIOReturnSuccess;
 		break;
 	default:
 		IOLog("LavenderGPU: request %u is not known here\n", selector);

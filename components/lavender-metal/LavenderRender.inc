@@ -175,13 +175,21 @@ deviceNewTexture(__unused id self, __unused SEL _cmd, id desc)
 	st = STATE(o, struct texstate);
 	memset(st, 0, sizeof(*st));
 	pthread_mutex_lock(&gGPULock);
-	ok = lavBufNew((len + 4095) & ~(size_t)4095, &st->b);
+	ok = lavBufNewTex((len + 4095) & ~(size_t)4095, &st->b);   /* x00qd: not zeroed (undefined in Metal), may be reused */
+	if (ok) {
+		gLavStat[0]++;
+		if (st->b.slab < 0) {
+			gLavStat[2]++;
+		}
+	} else {
+		gLavStat[10]++;
+	}
+	lavStatSend();
 	pthread_mutex_unlock(&gGPULock);
 	if (!ok) {
 		[o release];
 		return nil;
 	}
-	memset(st->b.cpu, 0, st->b.len);
 	st->width = (uint32_t)w;
 	st->height = (uint32_t)h;
 	st->format = (uint32_t)fmt;
@@ -314,6 +322,7 @@ surfacePullIfDirty(struct texstate * t)
 		struct bufstate * bs = STATE(t->backingBuffer, struct bufstate);
 		size_t row = (size_t)t->width * t->bpp;
 
+		lavWaitAll(3);                  /* x00qd: a stream in flight may read the texture */
 		if (t->backingPitch < row) {
 			row = (size_t)t->backingPitch;
 		}
@@ -328,6 +337,7 @@ surfacePullIfDirty(struct texstate * t)
 	}
 	if (t->zeroCopy) {
 		if (!t->seedValid || IOSurfaceGetSeed(t->surface) != t->lastSeed) {
+			lavWaitAll(3);
 			lavSurfaceSync(t->surfaceId, 1);
 			t->lastSeed = IOSurfaceGetSeed(t->surface);
 			t->seedValid = YES;
@@ -335,6 +345,7 @@ surfacePullIfDirty(struct texstate * t)
 		return;
 	}
 	if (!t->seedValid || IOSurfaceGetSeed(t->surface) != t->lastSeed) {
+		lavWaitAll(3);
 		surfaceCopy(t, NO);
 	}
 }
@@ -594,6 +605,10 @@ texDealloc(id self, __unused SEL _cmd)
 
 	if (!st->backingAlias && !st->zeroCopy && st->b.handle != 0) {
 		pthread_mutex_lock(&gGPULock);
+		gLavStat[1]++;
+		if (st->b.slab < 0) {
+			gLavStat[3]++;
+		}
 		lavBufFree(&st->b);
 		pthread_mutex_unlock(&gGPULock);
 	}
@@ -993,7 +1008,8 @@ readBlend(id desc, uint64_t index, struct lav5_blend * out)
  * compiled stages are kept in /var/tmp/lavmetal-cache, one file per vertex/fragment pair, keyed by the two metallibs and the
  * function names and by this plug-in build (the compiler changes with it).
  */
-#define PIPE_CACHE_DIR "/var/tmp/lavmetal-cache"
+/* x00qd: /var/tmp is emptied at every boot, and backboardd (mobile, sandboxed) may write only its own Caches directory */
+#define PIPE_CACHE_DIR "/var/mobile/Library/Caches/com.apple.backboardd"
 #define PIPE_CACHE_MAGIC 0x4c56433au
 
 static uint64_t
@@ -1034,7 +1050,7 @@ pipeCachePathSpec(struct fnstate * vs, struct fnstate * fs, const struct lavcc_u
 {
 	uint64_t h = pipeKeyHash(vs, fs, uvals, nuvals);
 
-	snprintf(path, n, PIPE_CACHE_DIR "/%016llx.pipe", (unsigned long long)h);
+	snprintf(path, n, PIPE_CACHE_DIR "/lavm-%016llx.pipe", (unsigned long long)h);
 }
 
 static BOOL
@@ -1131,8 +1147,7 @@ pipeCacheStoreSpec(struct fnstate * vs, struct fnstate * fs, const struct lavcc_
 	uint32_t magic = PIPE_CACHE_MAGIC;
 	FILE * f;
 
-	mkdir(PIPE_CACHE_DIR, 01777);
-	chmod(PIPE_CACHE_DIR, 01777);
+	(void)mkdir(PIPE_CACHE_DIR, 0755);     /* x00qd: backboardd's own directory: exists, keep its mode */
 	pipeCachePathSpec(vs, fs, uvals, nuvals, path, sizeof(path));
 	snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
 	f = fopen(tmp, "wb");
@@ -2494,7 +2509,10 @@ drawBatchFlushImpl(struct draw_batch * b)
 		drawBatchReset(b);
 		return NO;
 	}
-	ok = lavSubmit(b->words, b->len + ep);
+	ok = lavSubmitCB(b->words, b->len + ep);
+	if (ok && gLastWasAsync) {
+		lavBytesRetire(gLastSeq);       /* x00qd: the next batch fills the next setBytes buffer */
+	}
 	b->total_submits++;
 	if (!ok) {
 		lavlog("draw batch (%u draws, %zu words) FAILED", b->draws, b->len + ep);

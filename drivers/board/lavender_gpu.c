@@ -3071,6 +3071,7 @@ extern void LavenderGPUSelfTest(void);
 
 static int lav_svc_ready;
 static uint32_t lav_svc_seq;
+static vm_offset_t rptr_va_wc;
 
 int
 lavender_gpu_service_ready(void)
@@ -3078,16 +3079,72 @@ lavender_gpu_service_ready(void)
 	return lav_svc_ready;
 }
 
-uint32_t
-lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
+int lavender_gpu_service_wait(uint32_t seq);
+int
+lavender_gpu_service_wait(uint32_t seq)
 {
-	volatile uint32_t *f = (volatile uint32_t *)(rptr_va + 0xe00);
-	uint32_t seq;
+	volatile uint32_t *f = (volatile uint32_t *)((rptr_va_wc ? rptr_va_wc : rptr_va) + 0xe00);
+
+	if (!lav_svc_ready || seq == 0) {
+		return 0;
+	}
+	{
+		uint64_t spin_until;
+		clock_interval_to_deadline(500, NSEC_PER_USEC, &spin_until);
+		while (mach_absolute_time() < spin_until) {
+			if (!rptr_va_wc) {
+				flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
+			}
+			if ((int32_t)(*f - seq) >= 0) {
+				return 0;
+			}
+			__asm__ volatile("yield" ::: "memory");
+		}
+	}
+	for (int i = 0; i < 75; i++) {
+		uint64_t dl;
+		if (!rptr_va_wc) {
+			flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
+		}
+		if ((int32_t)(*f - seq) >= 0) {
+			return 0;
+		}
+		clock_interval_to_deadline(200, NSEC_PER_USEC, &dl);
+		(void)assert_wait_deadline(&lav_chan, THREAD_UNINT, dl);
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+	for (int i = 0; i < 10000; i++) {
+		if (!rptr_va_wc) {
+			flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
+		}
+		if ((int32_t)(*f - seq) >= 0) {
+			return 0;
+		}
+		lav_wait(1);
+	}
+	hakios_say("LAVGPU: service wait %u timed out (fence=%u)\n", seq, *f);
+	return ETIMEDOUT;
+}
+
+uint32_t lavender_gpu_service_submit_ex(const uint32_t *dw, uint32_t count, int *status, int nowait);
+uint32_t
+lavender_gpu_service_submit_ex(const uint32_t *dw, uint32_t count, int *status, int nowait)
+{
+	uint32_t seq, need;
 
 	*status = 0;
 	if (!lav_svc_ready || count == 0 || count > 8192) {
 		*status = EINVAL;
 		return 0;
+	}
+	need = count + 20u;
+	for (int w = 0; w < 5000; w++) {
+		uint32_t rptr = rd(gpu, A5_CP_RB_RPTR) & ((RING_BYTES / 4) - 1u);
+		uint32_t free_dw = (rptr - ring_wptr - 1u) & ((RING_BYTES / 4) - 1u);
+		if (free_dw >= need) {
+			break;
+		}
+		lav_wait(1);
 	}
 	seq = ++lav_svc_seq;
 	ring_svc_mode = 1;
@@ -3102,46 +3159,24 @@ lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
 	ring_put(0);
 	ring_put(0x12);
 	ring_pkt7(CP_WAIT_FOR_IDLE, 0);
-	ring_pkt7(CP_MEM_WRITE, 3);			/* the fence: a plain CP write, like the user's own */
+	ring_pkt7(CP_MEM_WRITE, 3);			/* monotonic fence seq written by CP */
 	ring_put((uint32_t)(rptr_pa + 0xe00));
 	ring_put((uint32_t)((rptr_pa + 0xe00) >> 32));
 	ring_put(seq);
 	ring_pkt7(CP_WAIT_FOR_IDLE, 0);
-	*f = 0;
-	flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
-	if (ring_submit("service stream") != 0) {
-		*status = EIO;
-		return 0;
+	flush_dcache64((addr64_t)ring_pa, RING_BYTES, TRUE);
+	wr(gpu, A5_CP_RB_WPTR, ring_wptr);
+	if (nowait) {
+		return seq;
 	}
-	{
-		uint64_t spin_until;
-		clock_interval_to_deadline(500, NSEC_PER_USEC, &spin_until);
-		while (mach_absolute_time() < spin_until) {
-			if (*f == seq) {
-				return seq;
-			}
-			__asm__ volatile("yield" ::: "memory");
-		}
-	}
-	for (int i = 0; i < 75; i++) {
-		uint64_t dl;
-		if (*f == seq) {
-			return seq;
-		}
-		clock_interval_to_deadline(200, NSEC_PER_USEC, &dl);
-		(void)assert_wait_deadline(&lav_chan, THREAD_UNINT, dl);
-		thread_block(THREAD_CONTINUE_NULL);
-	}
-	for (int i = 0; i < 10000; i++) {
-		flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
-		if (*f == seq) {
-			return seq;
-		}
-		lav_wait(1);
-	}
-	hakios_say("LAVGPU: service stream %u: the fence was not written (%08x)\n", seq, *f);
-	*status = ETIMEDOUT;
-	return 0;
+	*status = lavender_gpu_service_wait(seq);
+	return *status == 0 ? seq : 0;
+}
+
+uint32_t
+lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
+{
+	return lavender_gpu_service_submit_ex(dw, count, status, 0);
 }
 
 static void
@@ -3153,6 +3188,9 @@ lav_service_start(int selftest)
 	}
 	*(volatile uint32_t *)(rptr_va + 0xe00) = 0;
 	flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
+	if (rptr_va_wc == 0) {
+		rptr_va_wc = ml_io_map_wcomb((vm_offset_t)rptr_pa, 0x1000);
+	}
 	(void)PE_parse_boot_argn("lavgpu_verbose", &lav_svc_verbose, sizeof(lav_svc_verbose));
 	lav_svc_ready = 1;
 	LavenderGPUStart();
@@ -3342,6 +3380,23 @@ int
 lavender_gpu_service_ready(void)
 {
 	return 0;
+}
+
+uint32_t lavender_gpu_service_submit_ex(const uint32_t *dw, uint32_t count, int *status, int nowait);
+uint32_t
+lavender_gpu_service_submit_ex(__unused const uint32_t *dw, __unused uint32_t count, int *status, __unused int nowait)
+{
+	if (status != NULL) {
+		*status = ENXIO;
+	}
+	return 0;
+}
+
+int lavender_gpu_service_wait(uint32_t seq);
+int
+lavender_gpu_service_wait(__unused uint32_t seq)
+{
+	return ENXIO;
 }
 
 uint32_t lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status);

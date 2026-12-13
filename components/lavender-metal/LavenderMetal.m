@@ -83,7 +83,8 @@ lavlog(const char * fmt, ...)
 /* ------------------------------------------------------------------------------------------------------------------ */
 
 enum { kLavInfo = 0, kLavBufNew = 1, kLavBufFree = 2, kLavSubmit = 3, kLavSubmitBuf = 4, kLavMetal = 5,
-       kLavSurfaceInfo = 6, kLavSurfaceSync = 7 };
+       kLavSurfaceInfo = 6, kLavSurfaceSync = 7, kLavWaitFence = 8 };   /* 8: x00qd kernel (kLavInfo version 2) */
+struct lav_info { uint32_t version, ready, submits, last_fence; };
 
 struct lav_buf_new { uint64_t size; uint32_t handle, pad; uint64_t address; };
 struct lav_buf_free { uint32_t handle, pad; };
@@ -100,6 +101,7 @@ struct lbuf {
 	void * cpu;                     /* the process's mapping */
 	size_t len;
 	mach_vm_address_t map;
+	uint32_t tex;                   /* x00qd: a texture's buffer of its own: kept in the cache when freed */
 };
 
 static io_connect_t gConn;
@@ -110,6 +112,23 @@ static pthread_mutex_t gGPULock = PTHREAD_MUTEX_INITIALIZER;
 #define SCRATCH_OFFSET  0x8000u
 static size_t gMaxSubmitWords = 4096u;
 static uint32_t parity(uint32_t v);
+
+/*
+ * x00qd: asynchronous streams. With a kernel that has them (kLavInfo version >= 2), the streams of a command buffer's commit
+ * are submitted without waiting; gLastSeq is the last stream submitted, gDoneSeq the last one known to be done (the
+ * kernel's fence word carries each stream's seq, in order).
+ */
+static BOOL gAsync;
+static BOOL gAsyncCommit;               /* x00qd step 2 (kLavInfo version >= 3): commit does not wait for the GPU */
+static dispatch_queue_t gDoneQueue;     /* finishes committed command buffers, in order */
+static pthread_mutex_t gDoneLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gDoneCond = PTHREAD_COND_INITIALIZER;
+static uint32_t gLastSeq, gDoneSeq;
+static BOOL gLastWasAsync;
+static pthread_t gCommitThread;
+static volatile int gInCommit;
+static void lavWaitSeq(uint32_t seq, uint32_t why);
+static void lavWaitAll(uint32_t why);
 
 static BOOL
 lavBufNewDirect(size_t len, struct lbuf * b)
@@ -215,8 +234,131 @@ slabAdd(void)
 	return NO;
 }
 
+/*
+ * x00qd: a texture's buffer of its own is kept when freed (CoreAnimation makes and drops textures all the time) and a
+ * new texture of the same size takes it back: already mapped and touched, no new pages for the process to fault in
+ * and no zeroing by the kernel. A Metal texture's first contents are undefined, so it is handed back as it was, once
+ * the GPU is done with what was submitted before it was freed.
+ */
+#define TEXCACHE_N      6
+#define TEXCACHE_BYTES  (64u << 20)
+
+static struct lbuf gTexCache[TEXCACHE_N];
+static uint32_t gTexCacheSeq[TEXCACHE_N];
+static size_t gTexCacheBytes;
+static uint32_t gTexCacheHits, gTexCacheMisses, gTexCachePuts;
+
+/* x00qd: counters for the service's report (selector 9): 0 textures made, 1 freed, 2 made with a buffer of their own,
+ * 3 such freed, 4 cache hits, 5 misses, 6 puts, 7 drops, 8 cache KB, 9 takes skipped (GPU busy), 10 refused */
+static uint32_t gLavStat[12];
+
+static void
+lavStatSend(void)
+{
+	static uint32_t n;
+
+	if ((n++ & 31) != 0 || gConn == 0) {
+		return;
+	}
+	gLavStat[8] = (uint32_t)(gTexCacheBytes >> 10);
+	(void)IOConnectCallStructMethod(gConn, 9, gLavStat, sizeof(gLavStat), NULL, NULL);
+}
+
+static BOOL
+texCacheTake(size_t len, struct lbuf * b)
+{
+	uint32_t seq = 0;
+	BOOL found = NO;
+
+	pthread_mutex_lock(&gPoolLock);
+	for (int i = 0; i < TEXCACHE_N; i++) {
+		/* the service rounds up to its 16 KB page: what fits with less than that to spare */
+		if (gTexCache[i].handle != 0 && gTexCache[i].len >= len && gTexCache[i].len - len < 16384) {
+			if (gTexCacheSeq[i] != 0 && (int32_t)(gDoneSeq - gTexCacheSeq[i]) < 0) {
+				gLavStat[9]++;          /* the GPU may still use it: not now (no waiting under gGPULock) */
+				continue;
+			}
+			*b = gTexCache[i];
+			seq = gTexCacheSeq[i];
+			memset(&gTexCache[i], 0, sizeof(gTexCache[i]));
+			gTexCacheBytes = gTexCacheBytes >= b->len ? gTexCacheBytes - b->len : 0;
+			found = YES;
+			break;
+		}
+	}
+	if (found) {
+		gTexCacheHits++;
+		gLavStat[4]++;
+	} else {
+		gTexCacheMisses++;
+		gLavStat[5]++;
+	}
+	pthread_mutex_unlock(&gPoolLock);
+	(void)seq;
+	return found;
+}
+
+/* YES: the cache has it now */
+static BOOL
+texCachePut(struct lbuf * b)
+{
+	struct lbuf drop[TEXCACHE_N];
+	int nd = 0, slot = -1;
+
+	if (b->len > TEXCACHE_BYTES / 2) {
+		return NO;
+	}
+	pthread_mutex_lock(&gPoolLock);
+	for (int i = 0; i < TEXCACHE_N; i++) {
+		if (gTexCache[i].handle == 0) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot < 0) {
+		slot = (int)(gTexCachePuts % TEXCACHE_N);   /* full: drop one */
+		drop[nd++] = gTexCache[slot];
+		gTexCacheBytes -= gTexCache[slot].len;
+		memset(&gTexCache[slot], 0, sizeof(gTexCache[slot]));
+	}
+	for (int i = 0; i < TEXCACHE_N && gTexCacheBytes + b->len > TEXCACHE_BYTES; i++) {
+		if (i != slot && gTexCache[i].handle != 0) {   /* over the byte cap: drop others */
+			drop[nd++] = gTexCache[i];
+			gTexCacheBytes -= gTexCache[i].len;
+			memset(&gTexCache[i], 0, sizeof(gTexCache[i]));
+		}
+	}
+	gTexCache[slot] = *b;
+	gTexCacheSeq[slot] = gLastSeq;
+	gTexCacheBytes += b->len;
+	gTexCachePuts++;
+	gLavStat[6]++;
+	gLavStat[7] += (uint32_t)nd;
+	pthread_mutex_unlock(&gPoolLock);
+	for (int k = 0; k < nd; k++) {
+		lavBufFreeDirect(&drop[k]);
+	}
+	memset(b, 0, sizeof(*b));
+	return YES;
+}
+
+static BOOL lavBufNewEx(size_t len, struct lbuf * b, BOOL tex);
+
 static BOOL
 lavBufNew(size_t len, struct lbuf * b)
+{
+	return lavBufNewEx(len, b, NO);
+}
+
+/* x00qd: a texture's memory: not zeroed, and a buffer of its own may come from the cache */
+static BOOL
+lavBufNewTex(size_t len, struct lbuf * b)
+{
+	return lavBufNewEx(len, b, YES);
+}
+
+static BOOL
+lavBufNewEx(size_t len, struct lbuf * b, BOOL tex)
 {
 	uint32_t npages = (uint32_t)((len + POOL_PAGE - 1) / POOL_PAGE);
 
@@ -226,6 +368,17 @@ lavBufNew(size_t len, struct lbuf * b)
 	}
 	if ((size_t)npages * POOL_PAGE >= POOL_SLAB_BYTES / 2 || gConn == 0 || gStream.handle == 0) {
 		/* big (or the stream buffer, made before the pool is usable): its own */
+		if (tex && gConn != 0 && gStream.handle != 0) {
+			if (texCacheTake((size_t)npages * POOL_PAGE, b)) {
+				b->tex = 1;
+				return YES;
+			}
+			if (lavBufNewDirect((size_t)npages * POOL_PAGE, b)) {
+				b->tex = 1;
+				return YES;
+			}
+			return NO;
+		}
 		return lavBufNewDirect((size_t)npages * POOL_PAGE, b);
 	}
 	pthread_mutex_lock(&gPoolLock);
@@ -247,7 +400,9 @@ lavBufNew(size_t len, struct lbuf * b)
 			b->len = (size_t)npages * POOL_PAGE;
 			b->map = 0;
 			pthread_mutex_unlock(&gPoolLock);
-			memset(b->cpu, 0, b->len);
+			if (!tex) {
+				memset(b->cpu, 0, b->len);
+			}
 			return YES;
 		}
 		if (attempt == 0 && !slabAdd()) {
@@ -265,11 +420,17 @@ lavBufFree(struct lbuf * b)
 	if (b->handle == 0) {
 		return;
 	}
+	if (gInCommit && pthread_equal(pthread_self(), gCommitThread)) {
+		lavWaitAll(4);          /* x00qd: a stream still in flight may read it */
+	}
 	if (b->slab >= 0) {
 		pthread_mutex_lock(&gPoolLock);
 		memset(gSlabs[b->slab].used + b->page, 0, b->npages);
 		pthread_mutex_unlock(&gPoolLock);
 		memset(b, 0, sizeof(*b));
+		return;
+	}
+	if (b->tex && texCachePut(b)) {
 		return;
 	}
 	lavBufFreeDirect(b);
@@ -313,8 +474,21 @@ lavOpen(void)
 			}
 			((uint32_t *)gStream.cpu)[0] = 0;
 		}
-		lavlog("the GPU service is open; stream buffer at GPU %#llx (max %zu dwords)",
-		    (unsigned long long)gStream.gpu, gMaxSubmitWords);
+		{
+			struct lav_info info;
+			size_t isz = sizeof(info);
+
+			memset(&info, 0, sizeof(info));
+			if (IOConnectCallStructMethod(gConn, kLavInfo, NULL, 0, &info, &isz) == KERN_SUCCESS && info.version >= 2) {
+				gAsync = YES;
+				if (info.version >= 3) {
+					gDoneQueue = dispatch_queue_create("lavmetal.done", DISPATCH_QUEUE_SERIAL);
+					gAsyncCommit = gDoneQueue != NULL;
+				}
+			}
+		}
+		lavlog("the GPU service is open; stream buffer at GPU %#llx (max %zu dwords), async streams %s, async commit %s",
+		    (unsigned long long)gStream.gpu, gMaxSubmitWords, gAsync ? "on" : "off", gAsyncCommit ? "on" : "off");
 	});
 	return gConn != 0 && gStream.handle != 0;
 }
@@ -349,15 +523,19 @@ lavSurfaceSync(uint32_t surfaceId, uint32_t op)
 	IOConnectCallStructMethod(gConn, kLavSurfaceSync, &req, sizeof(req), NULL, NULL);
 }
 
-/* One synchronous submission: the words go into the stream buffer and the service reads them from there. */
+/*
+ * One submission: the words go into the stream buffer and the service copies them into its ring before it returns (so the
+ * stream buffer is free again at once). nowait: return as soon as the GPU has it (x00qd kernel); else when it is done.
+ */
 static BOOL
-lavSubmit(const uint32_t * words, size_t count)
+lavSubmitEx(const uint32_t * words, size_t count, BOOL nowait)
 {
-	struct lav_submit_buf sb = { gStream.handle, 0, (uint32_t)count, 0 };
+	struct lav_submit_buf sb = { gStream.handle, 0, (uint32_t)count, nowait ? 1u : 0u };
 	struct lav_submit_out out = { 0, 0 };
 	size_t outsize = sizeof(out);
 	kern_return_t kr;
 
+	gLastWasAsync = NO;
 	if (count == 0 || count > gMaxSubmitWords) {
 		return NO;
 	}
@@ -367,7 +545,52 @@ lavSubmit(const uint32_t * words, size_t count)
 		lavlog("submit of %zu words: kr %#x fence %u status %u", count, kr, out.fence, out.status);
 		return NO;
 	}
+	gLastSeq = out.fence;
+	if (nowait) {
+		gLastWasAsync = YES;
+	} else if ((int32_t)(out.fence - gDoneSeq) > 0) {
+		gDoneSeq = out.fence;           /* in order: everything before it is done too */
+	}
 	return YES;
+}
+
+static BOOL
+lavSubmit(const uint32_t * words, size_t count)
+{
+	return lavSubmitEx(words, count, NO);
+}
+
+/* x00qd: a stream of the command buffer being committed, on its thread: no wait (when the kernel has async streams) */
+static BOOL
+lavSubmitCB(const uint32_t * words, size_t count)
+{
+	return lavSubmitEx(words, count, gAsync && gInCommit && pthread_equal(pthread_self(), gCommitThread));
+}
+
+/* x00qd: until every stream up to seq is done. why: 1 CPU op, 2 end of commit, 3 surface pull, 4 free, 5 bytes reuse */
+static void
+lavWaitSeq(uint32_t seq, uint32_t why)
+{
+	uint32_t w[2] = { seq, why };
+	static uint32_t fails;
+	kern_return_t kr;
+
+	if (seq == 0 || (int32_t)(gDoneSeq - seq) >= 0) {
+		return;
+	}
+	kr = IOConnectCallStructMethod(gConn, kLavWaitFence, w, sizeof(w), NULL, NULL);
+	if (kr != KERN_SUCCESS && fails++ < 8) {
+		lavlog("wait for stream %u (why %u): kr %#x", seq, why, kr);
+	}
+	if ((int32_t)(seq - gDoneSeq) > 0) {
+		gDoneSeq = seq;                 /* a failed wait means the GPU was reset: nothing older is pending either */
+	}
+}
+
+static void
+lavWaitAll(uint32_t why)
+{
+	lavWaitSeq(gLastSeq, why);
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
@@ -689,7 +912,8 @@ deviceNewBuffer(__unused id self, __unused SEL _cmd, uint64_t length, uint64_t o
 	if (!ok) {
 		return nil;
 	}
-	memset(st->b.cpu, 0, st->b.len);
+	/* x00qd: no memset here. The memory is already zero (lavBufNew zeroes slab pages, the kernel zeroes pool and direct
+	 * buffers), and clearing write-combine GPU memory from the CPU cost backboardd 100 s at start. */
 	st->options = options;
 	return o;
 }
@@ -1290,7 +1514,27 @@ runCopy(struct op * op)
 
 static Class gLibraryClass, gFunctionClass, gPipelineClass, gComputeClass;
 static pthread_mutex_t gCCLock = PTHREAD_MUTEX_INITIALIZER;
-static struct lbuf gBytes;                  /* the bytes setBytes: gave, for the dispatch being run */
+/*
+ * The bytes setBytes: gave, for the dispatch or draw batch being run. x00qd: three buffers in turn, so that the CPU fills the
+ * next one while the GPU may still read the last; each remembers the seq of the stream that used it. x00qd: 16 of them
+ * (1 MB each, made when first reached), so that the CPU does not wait for the GPU in the middle of a frame.
+ */
+#define LAV_BYTES_RING 16
+static struct lbuf gBytesRing[LAV_BYTES_RING];
+static uint32_t gBytesSeq[LAV_BYTES_RING];
+static int gBytesCur;
+#define gBytes (gBytesRing[gBytesCur])
+
+static void
+lavBytesRetire(uint32_t seq)
+{
+	gBytesSeq[gBytesCur] = seq;
+	gBytesCur = (gBytesCur + 1) % LAV_BYTES_RING;
+	lavWaitSeq(gBytesSeq[gBytesCur], 5);
+	if (gBytesRing[gBytesCur].handle == 0) {
+		(void)lavBufNew(1048576, &gBytesRing[gBytesCur]);
+	}
+}
 
 struct libstate {
 	struct lavcc_lib * lib;
@@ -2344,7 +2588,10 @@ runDispatch(struct op * op)
 		free(w);
 		return NO;
 	}
-	ok = lavSubmit(w, n);
+	ok = lavSubmitCB(w, n);
+	if (ok && gLastWasAsync) {
+		lavBytesRetire(gLastSeq);
+	}
 	if (!ok) {
 		lavlog("dispatch of %s: %ux%ux%u groups of %ux%ux%u, %zu words, FAILED", ps->k.name, ld.groups[0], ld.groups[1], ld.groups[2],
 		    ld.local[0], ld.local[1], ld.local[2], n);
@@ -2377,6 +2624,36 @@ lavNowUs(void)
 }
 
 static void
+cbSetStatus(struct cbstate * st, int status)
+{
+	pthread_mutex_lock(&gDoneLock);
+	st->status = status;
+	pthread_cond_broadcast(&gDoneCond);
+	pthread_mutex_unlock(&gDoneLock);
+}
+
+/* x00qd step 2: what commit did after its streams, once the GPU has done them (on gDoneQueue) */
+static void
+cbFinish(id self, uint32_t seq)
+{
+	struct cbstate * st = STATE(self, struct cbstate);
+
+	lavWaitSeq(seq, 2);
+	pthread_mutex_lock(&gGPULock);
+	cbSyncSurfaces(st);
+	pthread_mutex_unlock(&gGPULock);
+	cbFreeOps(st);
+	for (id d in st->drawables) {
+		((void (*)(id, SEL))objc_msgSend)(d, sel_registerName("present"));
+	}
+	[st->drawables removeAllObjects];
+	cbSetStatus(st, 4);                     /* Completed */
+	for (id h in st->handlers) {
+		((LavHandler)h)(self);
+	}
+}
+
+static void
 cbCommit(id self, __unused SEL _cmd)
 {
 	struct cbstate * st = STATE(self, struct cbstate);
@@ -2393,6 +2670,8 @@ cbCommit(id self, __unused SEL _cmd)
 	}
 	st->status = 3;                         /* Scheduled */
 	pthread_mutex_lock(&gGPULock);
+	gCommitThread = pthread_self();
+	gInCommit = 1;
 	t0 = lavNowUs();
 	drawBatchBeginCB();
 	for (size_t i = 0; i < st->nops && ok; i++) {
@@ -2406,6 +2685,9 @@ cbCommit(id self, __unused SEL _cmd)
 		ok = drawBatchFlush();
 		if (!ok) {
 			break;
+		}
+		if (st->ops[i].kind != OP_DISPATCH) {
+			lavWaitAll(1);          /* x00qd: these work on memory with the CPU */
 		}
 		switch (st->ops[i].kind) {
 		case OP_FILL:
@@ -2428,6 +2710,22 @@ cbCommit(id self, __unused SEL _cmd)
 	if (ok) {
 		ok = drawBatchFlush();
 	}
+	if (ok && gAsyncCommit) {
+		uint32_t seq = gLastSeq;
+
+		gInCommit = 0;
+		pthread_mutex_unlock(&gGPULock);
+		[self retain];
+		dispatch_async(gDoneQueue, ^{
+			@autoreleasepool {
+				cbFinish(self, seq);
+			}
+			[self release];
+		});
+		return;
+	}
+	lavWaitAll(2);                          /* x00qd: the command buffer completes before commit returns */
+	gInCommit = 0;
 	t1 = lavNowUs();
 	if (ok) {
 		cbSyncSurfaces(st);
@@ -2451,7 +2749,7 @@ cbCommit(id self, __unused SEL _cmd)
 		}
 	}
 	[st->drawables removeAllObjects];
-	st->status = ok ? 4 : 5;                /* Completed or Error */
+	cbSetStatus(st, ok ? 4 : 5);            /* Completed or Error */
 	for (id h in st->handlers) {
 		((LavHandler)h)(self);
 	}
@@ -2536,9 +2834,16 @@ encZero(__unused id self, __unused SEL _cmd)
 }
 
 static void
-cbWait(__unused id self, __unused SEL _cmd)
+cbWait(id self, __unused SEL _cmd)
 {
-	/* commit runs everything before it returns */
+	struct cbstate * st = STATE(self, struct cbstate);
+
+	/* x00qd step 2: a committed command buffer may still be on the GPU: until the done queue has finished it */
+	pthread_mutex_lock(&gDoneLock);
+	while (st->status >= 2 && st->status < 4) {
+		pthread_cond_wait(&gDoneCond, &gDoneLock);
+	}
+	pthread_mutex_unlock(&gDoneLock);
 }
 
 static void
@@ -2906,7 +3211,7 @@ registerObjectClasses(Class device)
 		ADD(gCommandBufferClass, "encodeWaitForEvent:value:", cbEventNoop, "v@:@Q");
 		ADD(gCommandBufferClass, "enqueue", cbEnqueue, "v@:");
 		ADD(gCommandBufferClass, "waitUntilCompleted", cbWait, "v@:");
-		ADD(gCommandBufferClass, "waitUntilScheduled", cbWait, "v@:");
+		ADD(gCommandBufferClass, "waitUntilScheduled", cbEnqueue, "v@:");   /* x00qd: scheduled once commit returns */
 		ADD(gCommandBufferClass, "addCompletedHandler:", cbAddHandler, "v@:@?");
 		ADD(gCommandBufferClass, "addScheduledHandler:", cbAddScheduled, "v@:@?");
 		ADD(gCommandBufferClass, "status", cbStatus, "Q@:");
