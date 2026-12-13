@@ -182,7 +182,7 @@ lavBufFreeDirect(struct lbuf * b)
  */
 #define POOL_PAGE       4096u
 #define POOL_MAX_SLABS  64
-#define POOL_SLAB_BYTES (4u << 20)
+#define POOL_SLAB_BYTES (8u << 20)
 
 struct slab {
 	struct lbuf big;
@@ -241,7 +241,7 @@ slabAdd(void)
  * the GPU is done with what was submitted before it was freed.
  */
 #define TEXCACHE_N      6
-#define TEXCACHE_BYTES  (64u << 20)
+#define TEXCACHE_BYTES  (32u << 20)
 
 static struct lbuf gTexCache[TEXCACHE_N];
 static uint32_t gTexCacheSeq[TEXCACHE_N];
@@ -1519,7 +1519,7 @@ static pthread_mutex_t gCCLock = PTHREAD_MUTEX_INITIALIZER;
  * next one while the GPU may still read the last; each remembers the seq of the stream that used it. x00qd: 16 of them
  * (1 MB each, made when first reached), so that the CPU does not wait for the GPU in the middle of a frame.
  */
-#define LAV_BYTES_RING 16
+#define LAV_BYTES_RING 4
 static struct lbuf gBytesRing[LAV_BYTES_RING];
 static uint32_t gBytesSeq[LAV_BYTES_RING];
 static int gBytesCur;

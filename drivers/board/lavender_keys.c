@@ -585,6 +585,8 @@ lavender_battery_poll(bool log_always)
 		st = (int)(chg1 & 0x07u);
 		chg = (st >= 1 && st <= 4) ? 1 : 0;
 	}
+	/* PM660 SCHG_USBIN INT_RT_STS bit 4 can remain latched; use active charger state / charge current. */
+	usb = (chg != 0 || st == 5 || ma < -20) ? 1 : 0;
 	if (soc >= 0) {
 		struct hakios_battery_state bs;
 

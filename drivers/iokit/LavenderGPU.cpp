@@ -57,7 +57,7 @@ enum {
 	kLavStats       = 9,
 };
 
-#define LAV_BUFFERS     512
+#define LAV_BUFFERS     2048
 #define LAV_BUFFER_MAX  (32ull << 20)
 #define LAV_SUBMIT_MAX  32768           /* bytes of PM4 words in one stream (8192 dwords) */
 
@@ -98,58 +98,87 @@ static IOReturn lavMetalSet(uint32_t on);
  * hands pieces of it out, a page at a time; when there is no pool a buffer is its own allocation, as before.
  */
 #define LAV_POOL_PAGE   4096ull
-static IOBufferMemoryDescriptor * gPool;
-static uint64_t gPoolPhys, gPoolSize;
-static uint8_t * gPoolUsed;                     /* one byte per page, under gLavLock */
-static uint32_t gPoolPages;
+#define LAV_MAX_POOLS   8
+#define LAV_POOL_TARGET (224ull << 20)
+
+struct lav_pool_chunk {
+	IOBufferMemoryDescriptor * mem;
+	uint64_t phys, size;
+	uint8_t * used;
+	uint32_t pages;
+};
+
+static struct lav_pool_chunk gPools[LAV_MAX_POOLS];
+static uint32_t gPoolCount;
 
 static void
 lavPoolInit(void)
 {
-	static const uint64_t sizes[] = {
-		192ull << 20, 160ull << 20, 128ull << 20, 96ull << 20,
-		64ull << 20, 32ull << 20, 16ull << 20, 8ull << 20, 4ull << 20
-	};
+	static const uint64_t chunk_sizes[] = { 32ull << 20, 16ull << 20, 8ull << 20, 4ull << 20 };
+	uint64_t total = 0;
 
-	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]) && gPool == NULL; i++) {
-		printf("LavenderGPU: pool of %llu MB: trying\n", sizes[i] >> 20);
-		IOBufferMemoryDescriptor * m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, sizes[i], 0x00000000FFFFF000ULL);
-
-		IOLog("LavenderGPU: pool of %llu MB: %s\n", sizes[i] >> 20, m != NULL ? "got it" : "no contiguous memory");
-		if (m != NULL) {
-			gPoolPages = (uint32_t)(sizes[i] / LAV_POOL_PAGE);
-			gPoolUsed = (uint8_t *)IOMallocData(gPoolPages);
-			if (gPoolUsed == NULL) {
-				m->release();
-				return;
+	while (gPoolCount < LAV_MAX_POOLS && total < LAV_POOL_TARGET) {
+		bool got = false;
+		for (unsigned i = 0; i < sizeof(chunk_sizes) / sizeof(chunk_sizes[0]); i++) {
+			uint64_t sz = chunk_sizes[i];
+			if (total + sz > LAV_POOL_TARGET) {
+				continue;
 			}
-			bzero(gPoolUsed, gPoolPages);
-			gPoolPhys = m->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
-			gPoolSize = sizes[i];
-			gPool = m;
-			IOLog("LavenderGPU: pool: pa %llx size %llu MB\n", gPoolPhys, gPoolSize >> 20);
+			IOBufferMemoryDescriptor * m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+			    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, sz, 0x00000000FFFFF000ULL);
+			if (m != NULL) {
+				uint32_t pages = (uint32_t)(sz / LAV_POOL_PAGE);
+				uint8_t * used = (uint8_t *)IOMallocData(pages);
+				if (used == NULL) {
+					m->release();
+					continue;
+				}
+				bzero(used, pages);
+				struct lav_pool_chunk * p = &gPools[gPoolCount++];
+				p->mem = m;
+				p->phys = m->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+				p->size = sz;
+				p->used = used;
+				p->pages = pages;
+				total += sz;
+				IOLog("LavenderGPU: pool[%u]: pa %llx size %llu MB (total %llu MB)\n",
+				    gPoolCount - 1, p->phys, sz >> 20, total >> 20);
+				got = true;
+				break;
+			}
+		}
+		if (!got) {
+			break;
 		}
 	}
-	if (gPool == NULL) {
+	if (gPoolCount == 0) {
 		IOLog("LavenderGPU: no pool: buffers are allocated one by one\n");
 	}
 }
 
-/* the first run of NPAGES free pages of the pool (gLavLock held), marked used; the page it starts at, or -1 */
-static int64_t
-lavPoolTake(uint32_t npages)
+/* the first run of NPAGES free pages across all pool chunks (gLavLock held); returns chunk index & start page */
+static bool
+lavPoolTake(uint32_t npages, uint32_t * out_idx, uint32_t * out_at)
 {
-	uint32_t run = 0;
+	for (uint32_t c = 0; c < gPoolCount; c++) {
+		struct lav_pool_chunk * p = &gPools[c];
+		uint32_t run = 0;
 
-	for (uint32_t i = 0; i < gPoolPages; i++) {
-		run = gPoolUsed[i] ? 0 : run + 1;
-		if (run == npages) {
-			memset(gPoolUsed + (i + 1 - npages), 1, npages);
-			return (int64_t)(i + 1 - npages);
+		if (p->pages < npages) {
+			continue;
+		}
+		for (uint32_t i = 0; i < p->pages; i++) {
+			run = p->used[i] ? 0 : run + 1;
+			if (run == npages) {
+				uint32_t at = i + 1 - npages;
+				memset(p->used + at, 1, npages);
+				*out_idx = c;
+				*out_at = at;
+				return true;
+			}
 		}
 	}
-	return -1;
+	return false;
 }
 
 class LavenderGPU : public IOService
@@ -187,7 +216,7 @@ lavPoolThread(void * arg, wait_result_t wr)
 	(void)wr;
 	printf("LavenderGPU: early pool: thread start\n");
 	lavPoolInit();
-	printf("LavenderGPU: early pool: done, pool %s\n", gPool != NULL ? "ok" : "none");
+	printf("LavenderGPU: early pool: done, %u chunks\n", gPoolCount);
 	gPoolState = 2;
 	thread_terminate(current_thread());
 }
@@ -226,7 +255,7 @@ LavenderGPUStart(void)
 	for (int w = 0; gPoolState == 1 && w < 1200; w++) {   /* the early thread may still be looking: up to 2 minutes */
 		IOSleep(100);
 	}
-	if (gPool == NULL && gPoolState != 1) {
+	if (gPoolCount == 0 && gPoolState != 1) {
 		lavPoolInit();
 	}
 	gpu = OSTypeAlloc(LavenderGPU);
@@ -281,15 +310,20 @@ lavMetalSet(uint32_t on)
 	return kIOReturnSuccess;
 }
 
+struct lav_buf_slot {
+	IOMemoryDescriptor * memory;
+	uint64_t address;
+	uint32_t poolIdx;
+	uint32_t poolAt;
+	uint32_t poolN;
+};
+
 class LavenderGPUUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(LavenderGPUUserClient);
 
 	task_t                          fTask;
-	IOMemoryDescriptor *            fMemory[LAV_BUFFERS];   /* handle n is fMemory[n - 1] */
-	uint64_t                        fAddress[LAV_BUFFERS];
-	uint32_t                        fPoolAt[LAV_BUFFERS];   /* the pool page the buffer starts at ... */
-	uint32_t                        fPoolN[LAV_BUFFERS];    /* ... and its length in pages (0: not from the pool) */
+	struct lav_buf_slot *           fSlots;                 /* LAV_BUFFERS entries, dynamically allocated */
 
 	IOReturn bufferNew(struct lav_buf_new * request);
 	IOReturn bufferFree(uint32_t handle);
@@ -302,6 +336,7 @@ class LavenderGPUUserClient : public IOUserClient
 public:
 	bool selfTest(void);
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
+	virtual void free(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits * options, IOMemoryDescriptor ** memory) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
@@ -317,24 +352,53 @@ LavenderGPUUserClient::initWithTask(task_t owningTask, void * securityID, UInt32
 		return false;
 	}
 	fTask = owningTask;
+	fSlots = (struct lav_buf_slot *)IOMallocData(sizeof(struct lav_buf_slot) * LAV_BUFFERS);
+	if (fSlots == NULL) {
+		return false;
+	}
+	bzero(fSlots, sizeof(struct lav_buf_slot) * LAV_BUFFERS);
 	return true;
+}
+
+void
+LavenderGPUUserClient::free(void)
+{
+	if (fSlots != NULL) {
+		IOLockLock(gLavLock);
+		for (uint32_t i = 0; i < LAV_BUFFERS; i++) {
+			if (fSlots[i].memory != NULL) {
+				fSlots[i].memory->release();
+				fSlots[i].memory = NULL;
+				if (fSlots[i].poolN != 0 && fSlots[i].poolIdx < gPoolCount) {
+					bzero(gPools[fSlots[i].poolIdx].used + fSlots[i].poolAt, fSlots[i].poolN);
+					fSlots[i].poolN = 0;
+				}
+			}
+		}
+		IOLockUnlock(gLavLock);
+		IOFreeData(fSlots, sizeof(struct lav_buf_slot) * LAV_BUFFERS);
+		fSlots = NULL;
+	}
+	IOUserClient::free();
 }
 
 IOReturn
 LavenderGPUUserClient::clientClose(void)
 {
-	IOLockLock(gLavLock);
-	for (uint32_t i = 0; i < LAV_BUFFERS; i++) {
-		if (fMemory[i] != NULL) {
-			fMemory[i]->release();
-			fMemory[i] = NULL;
-			if (fPoolN[i] != 0) {
-				bzero(gPoolUsed + fPoolAt[i], fPoolN[i]);
-				fPoolN[i] = 0;
+	if (fSlots != NULL) {
+		IOLockLock(gLavLock);
+		for (uint32_t i = 0; i < LAV_BUFFERS; i++) {
+			if (fSlots[i].memory != NULL) {
+				fSlots[i].memory->release();
+				fSlots[i].memory = NULL;
+				if (fSlots[i].poolN != 0 && fSlots[i].poolIdx < gPoolCount) {
+					bzero(gPools[fSlots[i].poolIdx].used + fSlots[i].poolAt, fSlots[i].poolN);
+					fSlots[i].poolN = 0;
+				}
 			}
 		}
+		IOLockUnlock(gLavLock);
 	}
-	IOLockUnlock(gLavLock);
 	if (!isInactive()) {
 		terminate();
 	}
@@ -346,13 +410,16 @@ LavenderGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, 
 {
 	IOReturn ret = kIOReturnBadArgument;
 
+	if (fSlots == NULL) {
+		return kIOReturnNoMemory;
+	}
 	IOLockLock(gLavLock);
-	if (type >= 1 && type <= LAV_BUFFERS && fMemory[type - 1] != NULL) {
-		fMemory[type - 1]->retain();
-		*memory = fMemory[type - 1];
-		*options = fPoolN[type - 1] != 0 ? kIOMapWriteCombineCache : 0;
+	if (type >= 1 && type <= LAV_BUFFERS && fSlots[type - 1].memory != NULL) {
+		fSlots[type - 1].memory->retain();
+		*memory = fSlots[type - 1].memory;
+		*options = fSlots[type - 1].poolN != 0 ? kIOMapWriteCombineCache : 0;
 		if (gLavVerbose) {
-			IOLog("LavenderGPU: map of buffer %u (%s)\n", (unsigned)type, fPoolN[type - 1] != 0 ? "pool" : "own");
+			IOLog("LavenderGPU: map of buffer %u (%s)\n", (unsigned)type, fSlots[type - 1].poolN != 0 ? "pool" : "own");
 		}
 		ret = kIOReturnSuccess;
 	}
@@ -366,35 +433,34 @@ LavenderGPUUserClient::bufferNew(struct lav_buf_new * request)
 	IOMemoryDescriptor * memory = NULL;
 	uint64_t size = round_page_64(request->size);
 	uint32_t slot = LAV_BUFFERS;
-	uint32_t at = 0, npages = 0;
+	uint32_t pidx = 0, at = 0, npages = 0;
 
-	if (request->size == 0 || size > LAV_BUFFER_MAX) {
+	if (fSlots == NULL || request->size == 0 || size > LAV_BUFFER_MAX) {
 		return kIOReturnBadArgument;
 	}
-	if (gPool != NULL) {
-		int64_t first;
+	if (gPoolCount != 0) {
+		uint32_t need = (uint32_t)(size / LAV_POOL_PAGE);
+		bool got;
 
-		npages = (uint32_t)(size / LAV_POOL_PAGE);
 		IOLockLock(gLavLock);
-		first = lavPoolTake(npages);
+		got = lavPoolTake(need, &pidx, &at);
 		IOLockUnlock(gLavLock);
-		if (first >= 0) {
-			at = (uint32_t)first;
-			/* a piece of the pool's own (wired) descriptor: a physical-range descriptor made here panics when mapped or DMA'd */
-			memory = IOSubMemoryDescriptor::withSubRange(gPool, (uint64_t)at * LAV_POOL_PAGE, size, kIODirectionInOut);
+		if (got) {
+			npages = need;
+			struct lav_pool_chunk * p = &gPools[pidx];
+			memory = IOSubMemoryDescriptor::withSubRange(p->mem, (uint64_t)at * LAV_POOL_PAGE, size, kIODirectionInOut);
 			if (memory == NULL) {
 				IOLockLock(gLavLock);
-				bzero(gPoolUsed + at, npages);
+				bzero(p->used + at, npages);
 				IOLockUnlock(gLavLock);
+				npages = 0;
 			} else {
-				/* what a service buffer is: zeroed (the pool's pieces were somebody's before) */
-				bzero((uint8_t *)gPool->getBytesNoCopy() + (uint64_t)at * LAV_POOL_PAGE, size);
+				bzero((uint8_t *)p->mem->getBytesNoCopy() + (uint64_t)at * LAV_POOL_PAGE, size);
 			}
 		}
 	}
-	if (memory == NULL && (gPool == NULL || size <= (1ull << 20))) {
+	if (memory == NULL && (gPoolCount == 0 || size <= (1ull << 20))) {
 		npages = 0;
-		/* below 4 GB and in one piece: the GPU's page table is the identity of the first four gigabytes */
 		memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
 		    size, 0x00000000FFFFF000ULL);
@@ -405,25 +471,27 @@ LavenderGPUUserClient::bufferNew(struct lav_buf_new * request)
 	}
 	IOLockLock(gLavLock);
 	for (uint32_t i = 0; i < LAV_BUFFERS; i++) {
-		if (fMemory[i] == NULL) {
+		if (fSlots[i].memory == NULL) {
 			slot = i;
 			break;
 		}
 	}
 	if (slot == LAV_BUFFERS) {
 		if (npages != 0) {
-			bzero(gPoolUsed + at, npages);
+			bzero(gPools[pidx].used + at, npages);
 		}
 		IOLockUnlock(gLavLock);
 		memory->release();
 		return kIOReturnNoResources;
 	}
-	fMemory[slot] = memory;
-	fPoolAt[slot] = at;
-	fPoolN[slot] = npages;
-	fAddress[slot] = npages != 0 ? gPoolPhys + (uint64_t)at * LAV_POOL_PAGE : memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+	fSlots[slot].memory = memory;
+	fSlots[slot].poolIdx = pidx;
+	fSlots[slot].poolAt = at;
+	fSlots[slot].poolN = npages;
+	fSlots[slot].address = npages != 0 ? gPools[pidx].phys + (uint64_t)at * LAV_POOL_PAGE :
+	    memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
 	request->handle = slot + 1;
-	request->address = fAddress[slot];
+	request->address = fSlots[slot].address;
 	request->size = size;
 	IOLockUnlock(gLavLock);
 	if (gLavVerbose) {
@@ -437,13 +505,16 @@ LavenderGPUUserClient::bufferFree(uint32_t handle)
 {
 	IOReturn ret = kIOReturnBadArgument;
 
+	if (fSlots == NULL) {
+		return kIOReturnNoMemory;
+	}
 	IOLockLock(gLavLock);
-	if (handle >= 1 && handle <= LAV_BUFFERS && fMemory[handle - 1] != NULL) {
-		fMemory[handle - 1]->release();
-		fMemory[handle - 1] = NULL;
-		if (fPoolN[handle - 1] != 0) {
-			bzero(gPoolUsed + fPoolAt[handle - 1], fPoolN[handle - 1]);
-			fPoolN[handle - 1] = 0;
+	if (handle >= 1 && handle <= LAV_BUFFERS && fSlots[handle - 1].memory != NULL) {
+		fSlots[handle - 1].memory->release();
+		fSlots[handle - 1].memory = NULL;
+		if (fSlots[handle - 1].poolN != 0 && fSlots[handle - 1].poolIdx < gPoolCount) {
+			bzero(gPools[fSlots[handle - 1].poolIdx].used + fSlots[handle - 1].poolAt, fSlots[handle - 1].poolN);
+			fSlots[handle - 1].poolN = 0;
 		}
 		ret = kIOReturnSuccess;
 	}
@@ -521,9 +592,10 @@ LavenderGPUUserClient::submitBuf(const struct lav_submit_buf * request, struct l
 		return kIOReturnNoMemory;
 	}
 	IOLockLock(gLavLock);
-	if (request->handle >= 1 && request->handle <= LAV_BUFFERS && fMemory[request->handle - 1] != NULL &&
-	    (uint64_t)request->offset + size <= fMemory[request->handle - 1]->getLength()) {
-		if (fMemory[request->handle - 1]->readBytes(request->offset, words, size) == size) {
+	if (fSlots != NULL && request->handle >= 1 && request->handle <= LAV_BUFFERS &&
+	    fSlots[request->handle - 1].memory != NULL &&
+	    (uint64_t)request->offset + size <= fSlots[request->handle - 1].memory->getLength()) {
+		if (fSlots[request->handle - 1].memory->readBytes(request->offset, words, size) == size) {
 			ret = kIOReturnSuccess;
 		} else {
 			ret = kIOReturnVMError;
@@ -593,7 +665,7 @@ LavenderGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 	bzero(&r, sizeof(r));
 	switch (selector) {
 	case kLavInfo:
-		r.info.version = 3;
+		r.info.version = 2; /* async streams inside commit; sync at commit end so scanout never tears */
 		r.info.ready = lavender_gpu_service_ready() ? 1 : 0;
 		r.info.submits = gLavSubmits;
 		r.info.last_fence = gLavLast;
@@ -734,8 +806,10 @@ LavenderGPUUserClient::selfTest(void)
 	if (ret != kIOReturnSuccess || bn.handle == 0) {
 		return false;
 	}
-	words = fPoolN[bn.handle - 1] != 0 ? (volatile uint32_t *)((uint8_t *)gPool->getBytesNoCopy() + (uint64_t)fPoolAt[bn.handle - 1] * LAV_POOL_PAGE) :
-	    (volatile uint32_t *)((IOBufferMemoryDescriptor *)fMemory[bn.handle - 1])->getBytesNoCopy();
+	words = fSlots[bn.handle - 1].poolN != 0 ?
+	    (volatile uint32_t *)((uint8_t *)gPools[fSlots[bn.handle - 1].poolIdx].mem->getBytesNoCopy() +
+	    (uint64_t)fSlots[bn.handle - 1].poolAt * LAV_POOL_PAGE) :
+	    (volatile uint32_t *)((IOBufferMemoryDescriptor *)fSlots[bn.handle - 1].memory)->getBytesNoCopy();
 
 	stream[0] = lav_pkt7(61, 3);                    /* CP_MEM_WRITE: address, then the words */
 	stream[1] = (uint32_t)bn.address;
