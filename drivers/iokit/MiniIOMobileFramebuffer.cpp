@@ -430,6 +430,7 @@ struct rec_frame {
 extern "C" uint64_t loader_recording[3];        /* { physical address, bytes, kernel address }: osfmk/arm64/loader_return.c */
 extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern "C" ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+extern "C" uint64_t hakios_normal_nc_lo, hakios_normal_nc_hi;
 
 /*
  * The panel's light made in software (bsd/dev/board/backlight.c, backend soft: a machine whose panel's
@@ -855,13 +856,18 @@ IOMobileFramebuffer::start(IOService * provider)
 		if (fb_wc != 0) {
 			ppnum_t fbpn = pmap_find_phys(kernel_pmap, (addr64_t) vinfo.v_baseaddr);
 			if (fbpn != 0) {
-				vm_offset_t wc = ml_io_map_wcomb((vm_offset_t) ptoa_64(fbpn),
-				    (vm_size_t) fPanelHeight * fRowBytes);
+				uint64_t fbpa = (uint64_t) ptoa_64(fbpn);
+				vm_size_t fbsz = (vm_size_t) fPanelHeight * fRowBytes;
+				uint64_t prev_lo = hakios_normal_nc_lo, prev_hi = hakios_normal_nc_hi;
+				hakios_normal_nc_lo = fbpa;
+				hakios_normal_nc_hi = fbpa + ((fbsz + PAGE_MASK) & ~(vm_size_t) PAGE_MASK);
+				vm_offset_t wc = ml_io_map_wcomb((vm_offset_t) fbpa, fbsz);
+				hakios_normal_nc_lo = prev_lo;
+				hakios_normal_nc_hi = prev_hi;
 				if (wc != 0) {
 					fBase = (uint8_t *) wc;
-					IOLog("MiniIOMobileFramebuffer: Write-Combine panel mapping active (pa %#llx, %u KB)\n",
-					    (unsigned long long) ptoa_64(fbpn),
-					    (unsigned) (((size_t) fPanelHeight * fRowBytes) >> 10));
+					IOLog("MiniIOMobileFramebuffer: Write-Combine (Normal-NC) panel mapping active (pa %#llx, %u KB)\n",
+					    (unsigned long long) fbpa, (unsigned) (fbsz >> 10));
 				}
 			}
 		}

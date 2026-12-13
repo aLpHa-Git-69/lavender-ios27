@@ -33,6 +33,8 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/vnode.h>
+#include <sys/mount.h>
+#include <sys/mount_internal.h>
 #include <sys/fcntl.h>
 #include <sys/uio.h>
 #include <sys/kauth.h>
@@ -797,8 +799,58 @@ lav_apply_cache_update(void)
 		return;
 	}
 
-	/* Stream verified payload into APFS file. */
+	/* Stream verified payload into target file; if rootfs is read-only (EROFS),
+	 * mount a ramfs overlay on the parent bundle directory (preserving Info.plist)
+	 * so we never have to reflash userdata or write to the root volume. */
 	err = vnode_open(path, FWRITE | O_CREAT | O_TRUNC, 0755, 0, &vp, ctx);
+	if (err == EROFS) {
+		char dir[257], plist_path[280];
+		char *slash = NULL;
+		vm_offset_t pva = 0;
+		uint32_t plist_len = 0;
+
+		strlcpy(dir, path, sizeof(dir));
+		for (char *p = dir; *p != '\0'; p++) {
+			if (*p == '/') {
+				slash = p;
+			}
+		}
+		if (slash != NULL && slash > dir) {
+			*slash = '\0';
+			snprintf(plist_path, sizeof(plist_path), "%s/Info.plist", dir);
+			if (kmem_alloc(kernel_map, &pva, 16384u, KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+				vnode_t pvp = NULLVP;
+				if (vnode_open(plist_path, FREAD, 0, 0, &pvp, ctx) == 0 && pvp != NULLVP) {
+					int presid = 0;
+					if (vn_rdwr(UIO_READ, pvp, (caddr_t)pva, 16384, 0, UIO_SYSSPACE,
+					    IO_NODELOCKED, vfs_context_ucred(ctx), &presid, vfs_context_proc(ctx)) == 0) {
+						plist_len = 16384u - (uint32_t)presid;
+					}
+					(void)vnode_close(pvp, FREAD, ctx);
+				}
+			}
+			int merr = kernel_mount("ramfs", NULLVP, NULLVP, dir, NULL, 0,
+			    MNT_NOSUID | MNT_NODEV, KERNEL_MOUNT_NOAUTH, ctx);
+			if (merr == 0) {
+				if (pva != 0 && plist_len > 0) {
+					vnode_t pvp = NULLVP;
+					if (vnode_open(plist_path, FWRITE | O_CREAT | O_TRUNC, 0644, 0, &pvp, ctx) == 0 && pvp != NULLVP) {
+						int presid = 0;
+						(void)vn_rdwr(UIO_WRITE, pvp, (caddr_t)pva, (int)plist_len, 0, UIO_SYSSPACE,
+						    IO_NODELOCKED, vfs_context_ucred(ctx), &presid, vfs_context_proc(ctx));
+						(void)vnode_close(pvp, FWRITE, ctx);
+					}
+				}
+				hakios_say("LAVUPD: mounted ramfs overlay on %s (Info.plist %u B)\n", dir, plist_len);
+				err = vnode_open(path, FWRITE | O_CREAT | O_TRUNC, 0755, 0, &vp, ctx);
+			} else {
+				hakios_say("LAVUPD: ramfs mount on %s failed: %d\n", dir, merr);
+			}
+			if (pva != 0) {
+				kmem_free(kernel_map, pva, 16384u);
+			}
+		}
+	}
 	if (err != 0 || vp == NULLVP) {
 		hakios_say("LAVUPD: open %s for write failed: %d\n", path, err);
 		kmem_free(kernel_map, cva, LAVUPD_CHUNK);
