@@ -1,58 +1,70 @@
-# On-Device Testing & Verification Guide (`lavender`)
+# On-Device Flashing, Testing, & Logging Guide (`lavender`)
 
-## Phase 1: Safe Darwin 27 Kernel Bring-Up (Preserves iOS 16 `userdata`)
+> [!WARNING]
+> **Always flash the XNU shim image to `boot` (`/dev/block/mmcblk0p60`), NEVER `recovery`.** Keeping TWRP / OrangeFox intact on `recovery` lets you pull `SANTONILOG1` logs and recover cleanly at any time.
 
-During Phase 1, **never** flash `userdata`. Only `recovery` is touched, and all diagnostic images enforce `emmcrw=0` (validated in CI).
+## 1. Initial Setup (One-Time Rootfs + GPU Firmware)
 
-### 1. Download CI Boot Images
-Download the `lavender-ios27-boot-img` artifact from the latest green **xnu-ios27** GitHub Actions workflow run. Verify checksums against `SHA256SUMS`:
-- `shim-boot-ios27-diag.img` — 4x Gold cores (`cpus=4`), read-only eMMC (`emmcrw=0`), live `-v` console, `SANTONILOG1` enabled (`sweetlog=1`), `tb24=1`, `debug=0x8`, `keepsyms=1`.
-- `shim-boot-ios27-1cpu.img` — Same diagnostics locked to core 0 (`cpus=1`) for isolating SMP bring-up issues.
-- `shim-boot-ios27.img` — Phase 2 normal boot image (`emmcrw=1 rootrw=1`, graphical console). **Do not use in Phase 1.**
+1. **Build or download artifacts from GitHub Actions**:
+   - **`xnu-ios27`** (`lavender-ios27-boot-img`): `shim-boot-ios27.img` / `shim-boot-ios27-rw-diag.img`.
+   - **`rootfs-ios27`** (`workflow_dispatch` with your own `iPhone12,1` iOS 27.2 IPSW URL): `ios27-root.simg` (~4.5 GiB sparse APFS) and `hakios-userland-obj` (`LavenderMetal`).
+2. **Pack your device's Adreno 512 firmware (`LAVFW1`)** from `/vendor/firmware` (`a512_zap.mdt`, `a512_zap.b00..b02`, `a530_pfp.fw`, `a530_pm4.fw`):
+   ```bash
+   python3 tools/lavender/pack_gpufw.py /path/to/vendor_firmware lavfw.img
+   ```
+3. **Flash rootfs (`userdata`), GPU firmware (`cache`), and kernel (`boot`)**:
+   ```bash
+   fastboot flash userdata ios27-root.simg
+   fastboot flash cache lavfw.img
+   fastboot flash boot shim-boot-ios27.img
+   fastboot reboot
+   ```
 
-### 2. Flash to `recovery` and Boot
-Put `lavender` into bootloader (`fastboot`) mode and flash `recovery` only:
+## 2. Updating `LavenderMetal` Without Re-flashing `userdata` (`LAVUPD1`)
+
+To avoid wearing out the eMMC with repeated 4.5 GiB `userdata` flashes, `drivers/board/lavender_gpu.c` checks raw `cache` partition offset `256 KiB` (LBA 512) for a `LAVUPD1` header and mounts an in-memory `ramfs` overlay on `/hakios/lib/LavenderMetal.bundle`:
 
 ```bash
-fastboot flash recovery shim-boot-ios27-diag.img
-fastboot reboot recovery
+# Pack LavenderMetal into a LAVUPD1 image
+python3 tools/lavender/pack_lavupd.py LavenderMetal lavupd.img
+
+# Combine LAVFW1 (padded to 256 KiB) + LAVUPD1 (at 256 KiB) into one ~8.1 MiB cache image
+python3 -c '
+fw = open("lavfw.img","rb").read().ljust(262144, b"\x00")
+upd = open("lavupd.img","rb").read()
+open("combined-cache.img","wb").write(fw + upd)
+'
+
+fastboot flash cache combined-cache.img
+fastboot reboot
 ```
 
-Or to test single-core isolation first if SMP stalls:
+## 3. Injecting Decoded `N104AP` ADT & Current `epoch=` Into `boot.img`
+
+If you have a decoded `DeviceTree.n104ap.im4p` (from your own `iPhone12,1` IPSW), you can build an enriched ADT with all 78 `/product` properties via:
 
 ```bash
-fastboot flash recovery shim-boot-ios27-1cpu.img
-fastboot reboot recovery
+python3 tools/lavender/mkadt.py --product-adt DeviceTree.n104ap.bin -o lavender-n104.adt
 ```
 
-### 3. Expected Phase 1 Behavior
-1. Bare-metal shim initializes the `1080x2340` framebuffer and displays verbose XNU (`27.x` / `xnu-12377.121.6`) early bring-up logs live on screen (`v_display = 0`).
-2. `gic_v3_irq` configures PPI `19` (`vtimer-intid`) and PSCI SMP brings up secondary cores (when `cpus=4`).
-3. `lavender_sdhci` locates GPT `userdata`, exposes `emmcroot0` read-only (`emmcrw=0`), and logs hardware/mount state to `SANTONILOG1`.
-4. **Known Phase 1 outcome**: Because `userdata` still holds iOS 16 userland while the kernel is Darwin 27 (`xnu-12377`), reaching either APFS mount or `launchd`/dyld ABI mismatch proves the Darwin 27 kernel, MMU, timer, SMP, eMMC driver, and display console are operational!
+And you can update boot-args (such as `epoch=$(date +%s)`, `rtc_off=...`, `sweetusb=3`, `fb_filter=0`) without recompiling XNU using [`tools/lavender/repack-shim-cmdline.py`](../tools/lavender/repack-shim-cmdline.py).
 
-### 4. Extracting `SANTONILOG1` Logs via TWRP
-If XNU panics, reboots, or stalls after displaying console text, boot into TWRP (or temporary `fastboot boot twrp.img`) and extract raw `SYSTEM` sectors:
+## 4. Capturing Logs
+
+### Option A: Live Console Over USB CDC-NCM (`lavender_usb.c`, default `sweetusb=3`)
+When `lavender` is running iOS 27 and plugged into a Linux/Android host over USB, DWC3 exposes a CDC-NCM Ethernet interface (`ue0`, `192.168.7.2`) streaming new console bytes every 100 ms as UDP datagrams to `192.168.7.1:5140`:
 
 ```bash
-adb pull /dev/block/by-name/system system.img
-# Or pull only the first 4 MiB (sectors 0..8192):
+# On the host (replace usb0 with the detected CDC-NCM interface):
+sudo ip addr add 192.168.7.1/24 dev usb0
+sudo ip link set usb0 up
+nc -ukl 5140
+```
+
+### Option B: Persistent `SANTONILOG1` Ring Buffer (via TWRP / OrangeFox)
+All early XNU & driver console output flushes synchronously to raw `SYSTEM` sectors `0..8192` (`4 MiB`), surviving hard resets and panics:
+
+```bash
 adb shell "dd if=/dev/block/by-name/system bs=512 count=8192" > system_log.bin
 python3 tools/lavender/sweet-log.py read system_log.bin
-```
-
----
-
-## Phase 2: Building & Flashing iOS 27 Rootfs (After Kernel Verification)
-
-Once Phase 1 confirms XNU 12377 boots cleanly to root mount on `lavender`:
-
-1. Trigger **Actions -> `rootfs-ios27` -> Run workflow** with a direct URL to an `iPhone12,1` iOS 27 IPSW (and matching corecrypto FIPS hashes if not `27.2/24B119`).
-2. Download `lavender-ios27-rootfs` (`ios27-root.simg`) and verify `SHA256SUMS`.
-3. Flash `userdata` (erasing iOS 16 userland) and switch `recovery` to `shim-boot-ios27.img`:
-
-```bash
-fastboot flash userdata ios27-root.simg
-fastboot flash recovery shim-boot-ios27.img
-fastboot reboot recovery
 ```
