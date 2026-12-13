@@ -60,23 +60,52 @@ export PATH="$MESA_WORK/venv/bin:$PATH"
 PATCHES=(air-frontend.patch air-ir3.patch freedreno-darwin.patch darwin-sdk.patch
 	ir3-round-default.patch ir3-shift-split.patch ir3-ssbo-subdword.patch)
 STAMP=$(cd "$MESA_PATCHES" && cat "${PATCHES[@]}" | hash256 | cut -d' ' -f1)
-if [ ! -d "mesa-$VERSION" ] || [ "$(cat "mesa-$VERSION/.hakios-patches" 2>/dev/null)" != "$STAMP" ]; then
-	[ -f "mesa-$VERSION.tar.xz" ] || curl -sL --fail -o "mesa-$VERSION.tar.xz" "https://archive.mesa3d.org/mesa-$VERSION.tar.xz"
-	echo "$SHA256  mesa-$VERSION.tar.xz" | check_hash256
-	rm -rf "mesa-$VERSION" "build-$IOS_ARCH"
-	tar xJf "mesa-$VERSION.tar.xz"
-	for p in "${PATCHES[@]}"; do
-		patch -s --no-backup-if-mismatch -d "mesa-$VERSION" -p1 < "$MESA_PATCHES/$p"
+ARCHIVES=(
+	src/compiler/air/libair.a
+	src/freedreno/ir3/libfreedreno_ir3.a
+	src/freedreno/isa/libir3encode.a
+	src/freedreno/isa/libir3decode.a
+	src/compiler/isaspec/libisaspec.a
+	src/compiler/nir/libnir.a
+	src/compiler/libcompiler.a
+	src/freedreno/fdl/libfreedreno_layout.a
+	src/freedreno/common/libfreedreno_common.a
+	src/util/libmesa_util.a
+	src/util/libmesa_util_sse41.a
+	src/util/blake3/libblake3.a
+	src/c11/impl/libmesa_util_c11.a
+)
+
+BUILD="build-$IOS_ARCH"
+HAVE_CACHED_ARCHIVES=1
+if [ ! -f "$BUILD/build.ninja" ] || [ "$(cat "mesa-$VERSION/.hakios-patches" 2>/dev/null)" != "$STAMP" ]; then
+	HAVE_CACHED_ARCHIVES=0
+else
+	for a in "${ARCHIVES[@]}"; do
+		[ -s "$BUILD/$a" ] || { HAVE_CACHED_ARCHIVES=0; break; }
 	done
-	echo "$STAMP" > "mesa-$VERSION/.hakios-patches"
 fi
 
-# Always refresh our AIR front end and hakios-drm shim so edits are picked up
-rm -rf "mesa-$VERSION/src/compiler/air" "mesa-$VERSION/src/hakios-drm"
-cp -r "$MESA_PATCHES/air" "mesa-$VERSION/src/compiler/air"
-cp -r "$MESA_PATCHES/hakios-drm" "mesa-$VERSION/src/hakios-drm"
+if [ "$HAVE_CACHED_ARCHIVES" = 1 ]; then
+	echo "  lavender-metal: reusing cached Mesa $VERSION ($IOS_ARCH) archives (${#ARCHIVES[@]} archives)"
+else
+	if [ ! -f "mesa-$VERSION/meson.build" ] || [ "$(cat "mesa-$VERSION/.hakios-patches" 2>/dev/null)" != "$STAMP" ]; then
+		[ -f "mesa-$VERSION.tar.xz" ] || curl -sL --fail -o "mesa-$VERSION.tar.xz" "https://archive.mesa3d.org/mesa-$VERSION.tar.xz"
+		echo "$SHA256  mesa-$VERSION.tar.xz" | check_hash256
+		rm -rf "mesa-$VERSION" "$BUILD"
+		tar xJf "mesa-$VERSION.tar.xz"
+		for p in "${PATCHES[@]}"; do
+			patch -s --no-backup-if-mismatch -d "mesa-$VERSION" -p1 < "$MESA_PATCHES/$p"
+		done
+		echo "$STAMP" > "mesa-$VERSION/.hakios-patches"
+	fi
 
-cat > "cross-$IOS_ARCH.ini" <<INI
+	# Always refresh our AIR front end and hakios-drm shim when building Mesa
+	rm -rf "mesa-$VERSION/src/compiler/air" "mesa-$VERSION/src/hakios-drm"
+	cp -r "$MESA_PATCHES/air" "mesa-$VERSION/src/compiler/air"
+	cp -r "$MESA_PATCHES/hakios-drm" "mesa-$VERSION/src/hakios-drm"
+
+	cat > "cross-$IOS_ARCH.ini" <<INI
 [binaries]
 c = ['$MESA_CC', '-arch', '$IOS_ARCH', '-isysroot', '$SDK', '-mios-version-min=16.0', '-D_DARWIN_C_SOURCE']
 cpp = ['$MESA_CXX', '-arch', '$IOS_ARCH', '-isysroot', '$SDK', '-mios-version-min=16.0', '-D_DARWIN_C_SOURCE', '-fuse-cxa-atexit']
@@ -97,45 +126,30 @@ endian = 'little'
 needs_exe_wrapper = true
 INI
 
-BUILD="build-$IOS_ARCH"
-if [ ! -f "$BUILD/build.ninja" ]; then
-	if ! meson setup "$BUILD" "mesa-$VERSION" --cross-file "cross-$IOS_ARCH.ini" --wrap-mode=nofallback \
-		--prefix=/hakios --libdir=lib --buildtype=release -Db_ndebug=true \
-		-Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm -Dvulkan-drivers= -Dglx=disabled \
-		-Degl=disabled -Dgbm=disabled -Dosmesa=true -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled \
-		-Dgles2=enabled -Dopengl=true -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled \
-		-Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled \
-		-Dgallium-va=disabled -Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > "meson-setup-$IOS_ARCH.log" 2>&1; then
-		echo "lavender-metal.sh: meson setup failed:" >&2
-		tail -n 60 "meson-setup-$IOS_ARCH.log" >&2
+	if [ ! -f "$BUILD/build.ninja" ]; then
+		if ! meson setup "$BUILD" "mesa-$VERSION" --cross-file "cross-$IOS_ARCH.ini" --wrap-mode=nofallback \
+			--prefix=/hakios --libdir=lib --buildtype=release -Db_ndebug=true \
+			-Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm -Dvulkan-drivers= -Dglx=disabled \
+			-Degl=disabled -Dgbm=disabled -Dosmesa=true -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled \
+			-Dgles2=enabled -Dopengl=true -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled \
+			-Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled \
+			-Dgallium-va=disabled -Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > "meson-setup-$IOS_ARCH.log" 2>&1; then
+			echo "lavender-metal.sh: meson setup failed:" >&2
+			tail -n 60 "meson-setup-$IOS_ARCH.log" >&2
+			exit 1
+		fi
+	fi
+
+	if ! ninja -C "$BUILD" -j"$NCPU" "${ARCHIVES[@]}" > "ninja-$IOS_ARCH.log" 2>&1; then
+		echo "lavender-metal.sh: ninja build failed:" >&2
+		tail -n 60 "ninja-$IOS_ARCH.log" >&2
 		exit 1
 	fi
+	for a in "${ARCHIVES[@]}"; do
+		[ -s "$BUILD/$a" ] || { echo "lavender-metal.sh: missing $BUILD/$a" >&2; exit 1; }
+	done
+	echo "  lavender-metal: Mesa $VERSION ($IOS_ARCH) built (${#ARCHIVES[@]} archives)"
 fi
-
-ARCHIVES=(
-	src/compiler/air/libair.a
-	src/freedreno/ir3/libfreedreno_ir3.a
-	src/freedreno/isa/libir3encode.a
-	src/freedreno/isa/libir3decode.a
-	src/compiler/isaspec/libisaspec.a
-	src/compiler/nir/libnir.a
-	src/compiler/libcompiler.a
-	src/freedreno/fdl/libfreedreno_layout.a
-	src/freedreno/common/libfreedreno_common.a
-	src/util/libmesa_util.a
-	src/util/libmesa_util_sse41.a
-	src/util/blake3/libblake3.a
-	src/c11/impl/libmesa_util_c11.a
-)
-if ! ninja -C "$BUILD" -j"$NCPU" "${ARCHIVES[@]}" > "ninja-$IOS_ARCH.log" 2>&1; then
-	echo "lavender-metal.sh: ninja build failed:" >&2
-	tail -n 60 "ninja-$IOS_ARCH.log" >&2
-	exit 1
-fi
-for a in "${ARCHIVES[@]}"; do
-	[ -s "$BUILD/$a" ] || { echo "lavender-metal.sh: missing $BUILD/$a" >&2; exit 1; }
-done
-echo "  lavender-metal: Mesa $VERSION ($IOS_ARCH) built (${#ARCHIVES[@]} archives)"
 
 # Extract Mesa's exact -D macro flags from build.ninja so C++ headers match libnir/libfreedreno_ir3 ABI
 S="$MESA_WORK/mesa-$VERSION"
