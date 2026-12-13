@@ -57,7 +57,7 @@ enum {
 	kLavStats       = 9,
 };
 
-#define LAV_BUFFERS     1024
+#define LAV_BUFFERS     512
 #define LAV_BUFFER_MAX  (32ull << 20)
 #define LAV_SUBMIT_MAX  32768           /* bytes of PM4 words in one stream (8192 dwords) */
 
