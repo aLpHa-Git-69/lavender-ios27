@@ -38,17 +38,30 @@ permissions:
 
 jobs:
   build-userland:
-    runs-on: macos-15-intel
-    timeout-minutes: 30
+    runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - name: Install userland build tools
         run: |
           command -v ldid >/dev/null || brew install ldid
           brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          brew list bison >/dev/null 2>&1 || brew install bison
           command -v python3.12 >/dev/null || brew install python@3.12
           ldid --version 2>&1 | head -n 1 || true
           /usr/bin/xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Cache Mesa 25.0.7 arm64e archives for LavenderMetal
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/lav-mesa/build-arm64e/build.ninja
+            /tmp/lav-mesa/build-arm64e/src
+            /tmp/lav-mesa/mesa-25.0.7/src
+            /tmp/lav-mesa/mesa-25.0.7/include
+            /tmp/lav-mesa/mesa-25.0.7/.hakios-patches
+            /tmp/lav-mesa/venv
+          key: lav-mesa-25.0.7-arm64e-arm64host-v1-${{ hashFiles('components/metal/plugin/tools/mesa/*.patch', 'components/metal/plugin/tools/mesa/air/*', 'darwin/userland/lavender-metal.sh') }}
 
       - name: Build Darwin 27 HakiOS binaries & injected dylibs (stage0, init, libhakios*)
         run: |
@@ -108,7 +121,7 @@ jobs:
           export BUILD="${{ inputs.build_id }}"
 
           bash darwin/userland/inj26.sh
-          COMPILE_ONLY=1 bash darwin/userland/root26-darwin.sh
+          MESA_WORK=/tmp/lav-mesa COMPILE_ONLY=1 bash darwin/userland/root26-darwin.sh
 
           mkdir -p out-obj
           cp -a "$OBJ"/. out-obj/
@@ -195,8 +208,8 @@ jobs:
             PROFILE_FLAG="--min"
           fi
 
-          echo "=== Building APFS rootfs with embedded /hakios ==="
-          OBJ="$IOS/obj" STAGE0="$IOS/obj/stage0" LAUNCHDAEMONS="$IOS/jobs26" \
+          echo "=== Building APFS rootfs with embedded /hakios + Metal shaders ==="
+          METAL=1 OBJ="$IOS/obj" STAGE0="$IOS/obj/stage0" LAUNCHDAEMONS="$IOS/jobs26" \
             EMBED_HAKIOS="$IOS/root26-darwin-tree" PACSTRIP="$PWD/arch/arm64/tools/pacstrip" \
             WORK="$IOS/image-tree" python3 darwin/tools/mkimage26.py $PROFILE_FLAG "$IOS/ios27-root.apfs"
 

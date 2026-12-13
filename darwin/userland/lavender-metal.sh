@@ -19,14 +19,18 @@ MESA_WORK=${MESA_WORK:-$XNUDEPS/build/mesa-lavender}
 mkdir -p "$MESA_WORK" "$OBJ/lavmetal-obj"
 
 if [ "$(uname -s)" = Darwin ]; then
-	if [ ! -d /usr/local/opt/bison/bin ] && [ ! -d /opt/homebrew/opt/bison/bin ]; then
-		if command -v brew >/dev/null 2>&1; then
-			brew install bison >&2 || true
-		fi
-	fi
-	for bp in /usr/local/opt/bison/bin /opt/homebrew/opt/bison/bin; do
+	for bp in /opt/homebrew/opt/bison/bin /usr/local/opt/bison/bin; do
 		[ -d "$bp" ] && export PATH="$bp:$PATH"
 	done
+	BISON_VER=$(bison --version 2>/dev/null | head -n 1 | grep -oE '[0-9]+\.[0-9]+' | head -n 1 || echo "0.0")
+	if [ "${BISON_VER%%.*}" -lt 3 ] 2>/dev/null; then
+		if [ ! -x "$MESA_WORK/tools/bin/bison" ]; then
+			mkdir -p "$MESA_WORK"
+			(cd "$MESA_WORK" && [ -f bison-3.8.2.tar.xz ] || curl -sL --fail -o bison-3.8.2.tar.xz https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz)
+			(cd "$MESA_WORK" && rm -rf bison-3.8.2 && tar xJf bison-3.8.2.tar.xz && cd bison-3.8.2 && ./configure --prefix="$MESA_WORK/tools" >/dev/null && make -j"$(sysctl -n hw.ncpu)" >/dev/null && make install >/dev/null)
+		fi
+		export PATH="$MESA_WORK/tools/bin:$PATH"
+	fi
 	MESA_CC=$(xcrun -sdk iphoneos -find clang)
 	MESA_CXX=$(xcrun -sdk iphoneos -find clang++)
 	MESA_AR=/usr/bin/ar
